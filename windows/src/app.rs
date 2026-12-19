@@ -48,8 +48,10 @@ const INFO_REFRESH: Duration = Duration::from_secs(1);
 /// Holding the mouse button on the video this long plays it at `HOLD_RATE`.
 const HOLD_DELAY: f64 = 0.35;
 const HOLD_RATE: f32 = 2.0;
-/// Moving further than this (points) while holding moves the window instead.
+/// Moving further than this (points) while holding starts a scrub.
 const HOLD_SLOP: f32 = 6.0;
+/// Dragging across the whole video width while holding scrubs this far.
+const HOLD_SCRUB_MS: i64 = 120_000;
 /// How opaque the right-click menu over the video is.
 const MENU_OPACITY: f32 = 0.86;
 /// How long the clip bar says where a saved clip went.
@@ -191,7 +193,10 @@ pub struct PlayerApp {
     window_title: String,
     /// Playing at `HOLD_RATE` while the mouse button is held on the video.
     boosting: bool,
-    /// The current press on the video turned into moving the window.
+    /// The current press on the video turned into a hold-scrub: (the media
+    /// time where the press started, pointer x there, last applied time).
+    hold_scrub: Option<(i64, f32, i64)>,
+    /// The current press on the video was spent with nothing to do.
     hold_dragged: bool,
 
     /// The piece of the current video marked for saving as a clip.
@@ -322,6 +327,7 @@ impl PlayerApp {
             video_rect: Rect::NOTHING,
             window_title: String::new(),
             boosting: false,
+            hold_scrub: None,
             hold_dragged: false,
             clip: None,
             clip_preview: None,
@@ -1267,7 +1273,8 @@ impl PlayerApp {
     }
 
     /// Press and hold on the video: faster playback while held, as on YouTube.
-    /// Press and move: drag the window, the video doubling as its handle.
+    /// Press and move sideways: scrub through the video. The window is moved
+    /// by its title bar.
     fn hold_on_video(&mut self, ctx: &egui::Context, resp: &egui::Response) {
         let held = resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_down());
         if self.drag_subtitles(ctx, resp, held) {
@@ -1278,30 +1285,56 @@ impl PlayerApp {
                 self.boosting = false;
                 self.player.set_rate(self.rate);
             }
+            self.hold_scrub = None;
             self.hold_dragged = false;
             return;
         }
-        if self.boosting || self.hold_dragged {
+        // A scrub in progress follows the pointer sideways.
+        if let Some((start_ms, origin_x, applied)) = self.hold_scrub {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            if let Some(x) = ctx.input(|i| i.pointer.interact_pos()).map(|p| p.x) {
+                let dx = (x - origin_x) / resp.rect.width().max(1.0);
+                let ms = start_ms + (dx * HOLD_SCRUB_MS as f32) as i64;
+                let ms = match self.player.length() {
+                    Some(len) => ms.clamp(0, len),
+                    None => ms.max(0),
+                };
+                if (ms - applied).abs() >= 250 {
+                    self.player.set_time(ms);
+                    self.hold_scrub = Some((start_ms, origin_x, ms));
+                }
+            }
             return;
         }
         let (origin, pos, start, now) =
             ctx.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos(), i.pointer.press_start_time(), i.time));
         let moved = origin.zip(pos).is_some_and(|(o, p)| o.distance(p) > HOLD_SLOP);
         if moved {
-            self.hold_dragged = true;
-            if !self.fullscreen {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            if self.boosting {
+                self.boosting = false;
+                self.player.set_rate(self.rate);
             }
-        } else if start.is_some_and(|t| now - t >= HOLD_DELAY) {
-            if self.player.is_playing() && self.has_picture() {
-                self.boosting = true;
-                self.player.set_rate(HOLD_RATE);
+            let can_scrub = self.is_active() && self.player.is_seekable() && !self.is_live();
+            match (can_scrub, origin) {
+                (true, Some(o)) => {
+                    let ms = self.player.time();
+                    self.hold_scrub = Some((ms, o.x, ms));
+                }
+                // Nothing to scrub (paused, a live stream, ...).
+                _ => self.hold_dragged = true,
+            }
+        } else if !self.boosting && !self.hold_dragged {
+            if start.is_some_and(|t| now - t >= HOLD_DELAY) {
+                if self.player.is_playing() && self.has_picture() {
+                    self.boosting = true;
+                    self.player.set_rate(HOLD_RATE);
+                } else {
+                    // Paused or nothing shown: nothing to speed up.
+                    self.hold_dragged = true;
+                }
             } else {
-                // Paused or nothing shown: nothing to speed up.
-                self.hold_dragged = true;
+                ctx.request_repaint_after(Duration::from_millis(30));
             }
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(30));
         }
     }
 
@@ -1311,7 +1344,7 @@ impl PlayerApp {
         let shift = ctx.input(|i| i.modifiers.shift);
         let can = self.has_picture() && self.is_active();
         if self.subtitle_drag.is_none() {
-            if !held || !shift || !can || self.boosting || self.hold_dragged {
+            if !held || !shift || !can || self.boosting || self.hold_scrub.is_some() || self.hold_dragged {
                 if shift && can && resp.hovered() && !held {
                     ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
                 }
@@ -1370,12 +1403,17 @@ impl PlayerApp {
         self.store.set_subtitle_scale(p);
     }
 
-    /// "×2" at the top of the video while the hold speed-up is on.
+    /// "×2" at the top of the video while the hold speed-up is on, the seek
+    /// target while a hold-scrub is dragging.
     fn boost_badge(&self, ui: &Ui, rect: Rect) {
-        if !self.boosting {
+        let text = if self.boosting {
+            format!("Скорость {}×", trim_float(HOLD_RATE))
+        } else if let Some((start, _, ms)) = self.hold_scrub {
+            let delta = (ms - start) / 1000;
+            format!("{} ({delta:+} с)", format_time(ms))
+        } else {
             return;
-        }
-        let text = format!("Скорость {}×", trim_float(HOLD_RATE));
+        };
         let galley = ui.painter().layout_no_wrap(text, FontId::proportional(16.0), Color32::WHITE);
         let size = galley.size() + vec2(32.0, 14.0);
         let pill = Rect::from_center_size(pos2(rect.center().x, rect.top() + 24.0 + size.y / 2.0), size);
