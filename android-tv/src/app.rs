@@ -216,12 +216,6 @@ struct AndroidState {
     /// The decoder's picture size last seen: on the video layer no frames
     /// reach `gpu_serial`, so a new video there shows up as a size change.
     layer_size: Option<(u32, u32)>,
-    /// When to restart the video track so libVLC re-reads the layer's
-    /// geometry: some TVs fit a new video to the previous one otherwise.
-    layer_restart: Option<Instant>,
-    /// The last track restart done by `layer_restart` (a restart makes the
-    /// size flicker, which must not schedule another one right away).
-    layer_restarted_at: Option<Instant>,
     /// When to close the app after the video output was switched.
     exit_at: Option<Instant>,
 }
@@ -395,8 +389,6 @@ impl PlayerApp {
                 hdr: None,
                 gpu_serial: 0,
                 layer_size: None,
-                layer_restart: None,
-                layer_restarted_at: None,
                 exit_at: None,
             },
         };
@@ -520,6 +512,8 @@ impl PlayerApp {
         let source = address.unwrap_or(&location).to_owned();
         #[cfg(target_os = "android")]
         let title = item.title.clone();
+        #[cfg(target_os = "android")]
+        let had_video = self.is_active();
         self.remember_position();
         self.ended = false;
         self.player.stop();
@@ -574,6 +568,11 @@ impl PlayerApp {
         self.resume_at = if self.live.expects_live() { None } else { self.store.position(&location) };
         #[cfg(target_os = "android")]
         if let Some(g) = &mut self.android.gpu {
+            // Start every video after the first with a fresh surface. This
+            // also covers a next episode with exactly the same dimensions.
+            if had_video && g.is_layer() {
+                g.recreate_view();
+            }
             g.ensure_attached();
         }
         if !self.player.play() {

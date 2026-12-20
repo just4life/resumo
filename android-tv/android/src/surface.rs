@@ -287,6 +287,27 @@ impl SurfaceVideo {
         }
     }
 
+    /// Gives the next video a fresh `SurfaceView`, just like the first one.
+    /// Some TVs keep fitting the picture to the previous surface's geometry
+    /// even after its layer is resized; replacing the surface avoids that.
+    pub fn recreate_view(&mut self) {
+        let Some(old) = self.view.take() else { return };
+        platform::on_main_thread(move || {
+            platform::with_env(|env, activity| {
+                let content = env
+                    .call_method(activity, "findViewById", "(I)Landroid/view/View;", &[JValue::Int(0x0102_0002)])?
+                    .l()?;
+                env.call_method(&content, "removeView", "(Landroid/view/View;)V", &[JValue::Object(old.view.as_obj())])?;
+                Ok(())
+            });
+        });
+        self.view = add_video_view(&self.awindow, &self.listener, &self.subs.st)
+            .map(|view| VideoView { view, rect: None, checked: None, nudges: Vec::new() });
+        self.has_picture = false;
+        self.has_subtitles = false;
+        log::info!("video layer recreated for a new video: {}", self.view.is_some());
+    }
+
     /// The `AWindow` for `libvlc_media_player_set_android_context`.
     pub fn awindow(&self) -> *mut std::ffi::c_void {
         self.awindow.as_obj().as_raw() as *mut _

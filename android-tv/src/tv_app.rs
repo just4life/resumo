@@ -1284,12 +1284,6 @@ impl PlayerApp {
             self.android.gpu_serial = serial;
             self.android.layer_size = size;
             self.android.hdr = None;
-            // Some TVs fit the new video to the previous surface geometry
-            // despite the nudges; a track restart makes libVLC read the
-            // surface afresh. Only with a zoom on: "Целиком" isn't affected.
-            let may_restart = self.android.layer_restarted_at.is_none_or(|t| t.elapsed() > Duration::from_secs(30));
-            self.android.layer_restart = (size.is_some() && may_restart && self.android.view.zoom != Zoom::Fit)
-                .then(|| Instant::now() + Duration::from_millis(1500));
             if let Some(g) = &mut self.android.gpu {
                 g.reset();
             }
@@ -1309,13 +1303,6 @@ impl PlayerApp {
         }
         if shown.reattached {
             self.player.restart_video();
-        }
-        if self.android.layer_restart.is_some_and(|t| Instant::now() >= t) {
-            self.android.layer_restart = None;
-            self.android.layer_restarted_at = Some(Instant::now());
-            if self.is_active() {
-                self.player.restart_video();
-            }
         }
         // The layer nudges run on UI frames: keep them coming until done.
         if self.android.gpu.as_ref().is_some_and(|g| g.nudge_pending()) {
