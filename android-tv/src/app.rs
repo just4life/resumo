@@ -213,6 +213,9 @@ struct AndroidState {
     /// Whether the current video is HDR (worked out once it plays).
     hdr: Option<bool>,
     gpu_serial: u64,
+    /// The decoder's picture size last seen: on the video layer no frames
+    /// reach `gpu_serial`, so a new video there shows up as a size change.
+    layer_size: Option<(u32, u32)>,
     /// When to close the app after the video output was switched.
     exit_at: Option<Instant>,
 }
@@ -385,6 +388,7 @@ impl PlayerApp {
                 layer_picture: false,
                 hdr: None,
                 gpu_serial: 0,
+                layer_size: None,
                 exit_at: None,
             },
         };

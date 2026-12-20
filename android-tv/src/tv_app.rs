@@ -1265,15 +1265,18 @@ impl PlayerApp {
             return;
         }
         let serial = self.sink.with_frame(|f| f.serial);
-        if serial != self.android.gpu_serial {
+        let size = self.player.video_size();
+        // On the video layer no frames reach the sink: a new video there is
+        // seen by its size changing, not by the serial.
+        if serial != self.android.gpu_serial || size != self.android.layer_size {
             // Stopped, or another file: nothing of it is on screen yet.
             self.android.gpu_serial = serial;
+            self.android.layer_size = size;
             self.android.hdr = None;
             if let Some(g) = &mut self.android.gpu {
                 g.reset();
             }
         }
-        let size = self.player.video_size();
         if self.android.hdr.is_none() && size.is_some() {
             self.android.hdr = Some(self.looks_hdr());
         }
