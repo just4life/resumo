@@ -315,6 +315,11 @@ impl SurfaceVideo {
         self.view.as_ref().is_some_and(|v| !v.nudges.is_empty())
     }
 
+    /// Where the layer was last put, in window pixels (for the debug line).
+    pub fn layer_rect(&self) -> Option<[i32; 4]> {
+        self.view.as_ref().and_then(|v| v.rect)
+    }
+
     /// Takes the newest frames from the decoder (`video` is the picture's
     /// size from libVLC) and returns the textures to draw.
     pub fn frame(&mut self, gl: &glow::Context, frame: &mut eframe::Frame, window: (i32, i32), video: Option<(u32, u32)>, hdr: bool) -> Shown {
