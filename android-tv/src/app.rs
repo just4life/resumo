@@ -216,6 +216,10 @@ struct AndroidState {
     /// The decoder's picture size last seen: on the video layer no frames
     /// reach `gpu_serial`, so a new video there shows up as a size change.
     layer_size: Option<(u32, u32)>,
+    /// When a new video is ready for a brief "Целиком" resize, and when its
+    /// chosen zoom is restored. This repeats the manual TV workaround.
+    layer_fit_at: Option<Instant>,
+    layer_fill_at: Option<Instant>,
     /// When to close the app after the video output was switched.
     exit_at: Option<Instant>,
 }
@@ -389,6 +393,8 @@ impl PlayerApp {
                 hdr: None,
                 gpu_serial: 0,
                 layer_size: None,
+                layer_fit_at: None,
+                layer_fill_at: None,
                 exit_at: None,
             },
         };
@@ -567,13 +573,17 @@ impl PlayerApp {
         // A live stream has nowhere to continue from.
         self.resume_at = if self.live.expects_live() { None } else { self.store.position(&location) };
         #[cfg(target_os = "android")]
-        if let Some(g) = &mut self.android.gpu {
-            // Start every video after the first with a fresh surface. This
-            // also covers a next episode with exactly the same dimensions.
-            if had_video && g.is_layer() {
-                g.recreate_view();
+        {
+            self.android.layer_fit_at = None;
+            self.android.layer_fill_at = None;
+            if let Some(g) = &mut self.android.gpu {
+                g.ensure_attached();
+                // Once the next episode is playing, repeat the known-working
+                // manual resize: "Целиком" briefly, then the chosen zoom.
+                if had_video && g.is_layer() && self.android.view.zoom != Zoom::Fit {
+                    self.android.layer_fit_at = Some(Instant::now() + Duration::from_secs(2));
+                }
             }
-            g.ensure_attached();
         }
         if !self.player.play() {
             self.notify("Не удалось начать воспроизведение");
@@ -941,6 +951,9 @@ impl PlayerApp {
 
     #[cfg(target_os = "android")]
     fn set_zoom(&mut self, zoom: Zoom) {
+        // A manual choice cancels the automatic Fit -> Fill resync.
+        self.android.layer_fit_at = None;
+        self.android.layer_fill_at = None;
         // Bars are looked for again whenever cutting is turned on.
         if zoom != Zoom::Fit && !self.cuts_bars() && self.texture.is_none() {
             self.search_bars_again();

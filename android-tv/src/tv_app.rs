@@ -825,7 +825,8 @@ impl PlayerApp {
             let (w, h) = self.frame_size;
             let uv = self.eased_picture_uv(ctx);
             let aspect = (uv.width() * w) / (uv.height() * h);
-            let target = self.android.view.zoom.place(screen, aspect);
+            let zoom = if self.android.layer_fill_at.is_some() { Zoom::Fit } else { self.android.view.zoom };
+            let target = zoom.place(screen, aspect);
             if let Some(id) = self.video_id.filter(|_| !layer) {
                 let mut clipped = p.clone();
                 clipped.set_clip_rect(screen);
@@ -1287,6 +1288,20 @@ impl PlayerApp {
             if let Some(g) = &mut self.android.gpu {
                 g.reset();
             }
+        }
+        // Some TVs keep the old surface geometry until a large resize. Repeat
+        // the manual "Целиком" -> "Под экран" sequence after the new video
+        // has started, rather than merely nudging the already-wrong layer.
+        let now = Instant::now();
+        if size.is_some() && self.player.is_playing() && self.android.layer_fit_at.is_some_and(|t| now >= t) {
+            self.android.layer_fit_at = None;
+            self.android.layer_fill_at = Some(now + Duration::from_millis(200));
+        }
+        if self.android.layer_fill_at.is_some_and(|t| now >= t) {
+            self.android.layer_fill_at = None;
+        }
+        if self.android.layer_fit_at.is_some() || self.android.layer_fill_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         if self.android.hdr.is_none() && size.is_some() {
             self.android.hdr = Some(self.looks_hdr());
