@@ -1289,18 +1289,13 @@ impl PlayerApp {
                 g.reset();
             }
         }
-        // Some TVs keep the old surface geometry until a large resize. Repeat
-        // the manual "Целиком" -> "Под экран" sequence after the new video
-        // has started, rather than merely nudging the already-wrong layer.
+        // Keep the new video whole until it is playing, then apply the chosen
+        // zoom once. There is no wrong zoom and no visible Fit -> Fill detour.
         let now = Instant::now();
-        if size.is_some() && self.player.is_playing() && self.android.layer_fit_at.is_some_and(|t| now >= t) {
-            self.android.layer_fit_at = None;
-            self.android.layer_fill_at = Some(now + Duration::from_millis(200));
-        }
-        if self.android.layer_fill_at.is_some_and(|t| now >= t) {
+        if size.is_some() && self.player.is_playing() && self.android.layer_fill_at.is_some_and(|t| now >= t) {
             self.android.layer_fill_at = None;
         }
-        if self.android.layer_fit_at.is_some() || self.android.layer_fill_at.is_some() {
+        if self.android.layer_fill_at.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         if self.android.hdr.is_none() && size.is_some() {
