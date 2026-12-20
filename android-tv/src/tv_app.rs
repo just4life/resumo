@@ -1037,17 +1037,6 @@ impl PlayerApp {
         let rect = Rect::from_min_max(pos2(screen.right() - 400.0, screen.top()), screen.max);
         p.rect_filled(rect, 0.0, theme::SURFACE);
         p.text(rect.left_top() + vec2(28.0, 28.0), Align2::LEFT_TOP, panel.title(), FontId::proportional(24.0), theme::TEXT);
-        // TEMP: geometry of the video layer, to see what a TV does with it.
-        if matches!(panel, Panel::Picture) {
-            let dbg = format!(
-                "size={:?} frame={:?} zoom={:?}\nlayer={:?}",
-                self.player.video_size(),
-                self.frame_size,
-                self.android.view.zoom,
-                self.android.gpu.as_ref().and_then(|g| g.layer_rect())
-            );
-            p.text(rect.left_top() + vec2(28.0, 58.0), Align2::LEFT_TOP, dbg, FontId::proportional(12.0), theme::TEXT_DIM);
-        }
         let rows = self.panel_rows(panel);
         let area = Rect::from_min_max(rect.left_top() + vec2(16.0, 80.0), rect.right_bottom() - vec2(16.0, 48.0));
         let step = tv::ROW_H + 4.0;
