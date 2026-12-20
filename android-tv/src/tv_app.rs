@@ -1293,6 +1293,10 @@ impl PlayerApp {
         if shown.reattached {
             self.player.restart_video();
         }
+        // The layer nudges run on UI frames: keep them coming until done.
+        if self.android.gpu.as_ref().is_some_and(|g| g.nudge_pending()) {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         if let Some((w, h)) = size.filter(|_| self.android.layer_picture) {
             self.frame_size = (w as f32, h as f32);
         }

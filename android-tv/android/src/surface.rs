@@ -35,7 +35,7 @@ const ATTACH_CHECK: Duration = Duration::from_millis(300);
 /// Biggest picture kept: the TV's window is drawn at no more than 1080p.
 /// When to move the layer a little after a new video is opened, in
 /// milliseconds (see [`SurfaceVideo::reset`]).
-const NUDGES: [u64; 3] = [1000, 3000, 6000];
+const NUDGES: [u64; 6] = [500, 1500, 3000, 5000, 8000, 12000];
 
 const MAX_W: u32 = 1920;
 const MAX_H: u32 = 1080;
@@ -298,12 +298,21 @@ impl SurfaceVideo {
         self.has_subtitles = false;
         // Some TVs place a new video by the layer's size only when it changes
         // after the decoder started, as it does for the first video: the zoom
-        // was lost on the next episode. Moved a little a few times while the
-        // video starts, the layer is placed afresh for it.
+        // was lost on the next episode. The layer goes whole at once, so the
+        // next placement is a real change (as when the zoom is switched off
+        // and on by hand), and then it is nudged a few times while the video
+        // starts, so the layer is placed afresh for it.
+        self.place_layer_whole();
         if let Some(v) = &mut self.view {
             let now = Instant::now();
             v.nudges = NUDGES.iter().map(|ms| now + Duration::from_millis(*ms)).collect();
         }
+    }
+
+    /// A nudge is still scheduled: the UI must keep the frames coming, or
+    /// the nudges would only run when something else repaints.
+    pub fn nudge_pending(&self) -> bool {
+        self.view.as_ref().is_some_and(|v| !v.nudges.is_empty())
     }
 
     /// Takes the newest frames from the decoder (`video` is the picture's
