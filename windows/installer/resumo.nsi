@@ -1,7 +1,7 @@
 ; Resumo installer for Windows (NSIS 3, Unicode).
 ;
-; Build:  makensis -DSRC=<folder with resumo.exe, libvlc*.dll, plugins> \
-;                  -DVERSION=0.1.0 -DOUTFILE=Resumo-Setup.exe installer/resumo.nsi
+; Build:  makensis -DSRC=<folder with resumo-beta.exe, libvlc*.dll, plugins> \
+;                  -DVERSION=0.1.0 -DOUTFILE=Resumo-Beta-Setup.exe installer/resumo.nsi
 ;
 ; Installs per machine into Program Files, adds Start menu / desktop shortcuts,
 ; an uninstaller, and registers Resumo for video and audio files: ProgIDs,
@@ -20,19 +20,19 @@ SetCompressor /SOLID lzma
   !define VI_VERSION "${VERSION}.0"
 !endif
 !ifndef SRC
-  !error "Pass -DSRC=<folder with resumo.exe and libVLC>"
+  !error "Pass -DSRC=<folder with resumo-beta.exe and libVLC>"
 !endif
 !ifndef OUTFILE
-  !define OUTFILE "Resumo-Setup.exe"
+  !define OUTFILE "Resumo-Beta-Setup.exe"
 !endif
 
-!define APP        "Resumo"
-!define EXE        "resumo.exe"
+!define APP        "Resumo Beta"
+!define EXE        "resumo-beta.exe"
 !define PUBLISHER  "Resumo"
 !define REGKEY     "Software\${APP}"
 !define UNINSTKEY  "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP}"
-!define PROG_VIDEO "Resumo.Video"
-!define PROG_AUDIO "Resumo.Audio"
+!define PROG_VIDEO "ResumoBeta.Video"
+!define PROG_AUDIO "ResumoBeta.Audio"
 
 Name "${APP}"
 OutFile "${OUTFILE}"
@@ -58,9 +58,10 @@ VIAddVersionKey "LegalCopyright" "GPL-2.0-or-later"
 !define MUI_COMPONENTSPAGE_SMALLDESC
 
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
-!define MUI_FINISHPAGE_RUN_TEXT "Запустить Resumo"
+!define MUI_FINISHPAGE_RUN_TEXT "Запустить ${APP}"
 ; The "readme" checkbox is reused to open the Default Apps settings.
 !define MUI_FINISHPAGE_SHOWREADME
+!define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "Открыть настройки «Приложения по умолчанию»"
 !define MUI_FINISHPAGE_SHOWREADME_FUNCTION OpenDefaultApps
 
@@ -87,7 +88,7 @@ VIAddVersionKey "LegalCopyright" "GPL-2.0-or-later"
   ${If} ${MAKE_DEFAULT} == 1
     ReadRegStr $0 HKLM "Software\Classes\.${EXT}" ""
     ${If} $0 != "${PROGID}"
-      WriteRegStr HKLM "Software\Classes\.${EXT}" "Resumo.Backup" "$0"
+      WriteRegStr HKLM "Software\Classes\.${EXT}" "ResumoBeta.Backup" "$0"
       WriteRegStr HKLM "Software\Classes\.${EXT}" "" "${PROGID}"
     ${EndIf}
   ${EndIf}
@@ -98,10 +99,10 @@ VIAddVersionKey "LegalCopyright" "GPL-2.0-or-later"
   DeleteRegKey /ifempty HKLM "Software\Classes\.${EXT}\OpenWithProgids"
   ReadRegStr $0 HKLM "Software\Classes\.${EXT}" ""
   ${If} $0 == "${PROGID}"
-    ReadRegStr $1 HKLM "Software\Classes\.${EXT}" "Resumo.Backup"
+    ReadRegStr $1 HKLM "Software\Classes\.${EXT}" "ResumoBeta.Backup"
     WriteRegStr HKLM "Software\Classes\.${EXT}" "" "$1"
   ${EndIf}
-  DeleteRegValue HKLM "Software\Classes\.${EXT}" "Resumo.Backup"
+  DeleteRegValue HKLM "Software\Classes\.${EXT}" "ResumoBeta.Backup"
 !macroend
 
 !macro VideoTypes MACRO ARG1 ARG2
@@ -151,12 +152,12 @@ VIAddVersionKey "LegalCopyright" "GPL-2.0-or-later"
 Function OpenDefaultApps
   ; Windows 11 opens Resumo's own page with a "Set default" button;
   ; Windows 10 ignores the parameter and shows the general Default Apps page.
-  ExecShell "open" "ms-settings:defaultapps?registeredAppMachine=${APP}"
+  ExecShell "open" "ms-settings:defaultapps?registeredAppMachine=Resumo%20Beta"
 FunctionEnd
 
 Function .onInit
   ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP "Resumo работает только в 64-битной Windows."
+    MessageBox MB_ICONSTOP "${APP} работает только в 64-битной Windows."
     Abort
   ${EndIf}
   SetRegView 64
@@ -170,8 +171,12 @@ FunctionEnd
 
 ; ---------------------------------------------------------------- sections
 
-Section "Resumo" SecMain
+Section "${APP}" SecMain
   SectionIn RO
+  ; Never delete a stable installation's plugins, even for a custom /D path.
+  IfFileExists "$INSTDIR\resumo.exe" 0 +3
+    MessageBox MB_ICONSTOP "Здесь уже установлен Resumo. Выберите отдельную папку для бета-версии." /SD IDOK
+    Abort
   SetOutPath "$INSTDIR"
   ; Drop plugins from an older version so stale ones do not load.
   RMDir /r "$INSTDIR\plugins"
@@ -183,7 +188,7 @@ Section "Resumo" SecMain
 
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}"
 
-  ; App registration: "Open with" list, App Paths (Win+R "resumo"),
+  ; App registration: "Open with" list, App Paths (Win+R "resumo-beta"),
   ; and the Default Apps capabilities.
   !insertmacro ProgId ${PROG_VIDEO} "Видеофайл"
   !insertmacro ProgId ${PROG_AUDIO} "Аудиофайл"
@@ -217,7 +222,7 @@ Section "Ярлык на рабочем столе" SecDesktop
   CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}"
 SectionEnd
 
-Section "Плеер по умолчанию для видео" SecVideo
+Section /o "Плеер по умолчанию для видео" SecVideo
   !insertmacro VideoTypes Assoc ${PROG_VIDEO} 1
 SectionEnd
 
@@ -232,9 +237,9 @@ SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "Сам плеер и движок VLC."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Значок Resumo на рабочем столе."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecVideo} "Открывать mp4, mkv, avi и другие видеофайлы в Resumo."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecAudio} "Открывать mp3, flac, wav и другие аудиофайлы в Resumo."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Значок ${APP} на рабочем столе."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecVideo} "Открывать mp4, mkv, avi и другие видеофайлы в ${APP}."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecAudio} "Открывать mp3, flac, wav и другие аудиофайлы в ${APP}."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 ; ---------------------------------------------------------------- uninstall

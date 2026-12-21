@@ -101,7 +101,7 @@ public final class Playback {
                             .setOnAudioFocusChangeListener(FOCUS, main)
                             .build();
                 }
-                session = new MediaSession(app, "Resumo");
+                session = new MediaSession(app, "Resumo Beta");
                 // The lock screen shows the session of the app that plays and
                 // holds the audio focus (like Spotify); say it is local media.
                 session.setPlaybackToLocal(ATTRS);

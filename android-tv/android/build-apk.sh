@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Builds Resumo TV for Android TV into ../dist/Resumo-androidtv.apk, with
+# Builds Resumo TV for Android TV into ../dist/Resumo-Beta-androidtv.apk, with
 # libraries for both 64-bit and 32-bit ARM (many TVs and TV boxes run a
 # 32-bit system even on a 64-bit chip). ABIS="x86" builds
-# ../dist/Resumo-androidtv-x86.apk instead, for the Android TV emulator.
+# ../dist/Resumo-Beta-androidtv-x86.apk instead, for the Android TV emulator.
 #
 # Needs: Rust with the aarch64-linux-android and armv7-linux-androideabi
 # targets, the Android SDK (build-tools and a platform) and the NDK. Paths come from:
@@ -11,7 +11,7 @@
 #   VLC_AAR             libvlc-all .aar file     (default: downloaded from Maven Central)
 #   VERSION             app version, e.g. a release tag "1.2.1" or "v1.2.1"
 #                       (default: versionName/versionCode from AndroidManifest.xml).
-#                       versionCode becomes major*10000 + minor*100 + patch.
+#                       The beta sequence occupies the last three digits of versionCode.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -36,15 +36,18 @@ if [ -n "$VERSION" ]; then
         echo "VERSION=$VERSION does not start with a number" >&2
         exit 1
     fi
+    if [[ "$VERSION" =~ -beta\.([0-9]{1,3})$ ]]; then
+        version_code=$((version_code * 1000 + 10#${BASH_REMATCH[1]}))
+    fi
     version_args=(--replace-version --version-name "$VERSION" --version-code "$version_code")
     echo "Version $VERSION (versionCode $version_code)"
 fi
 ABIS="${ABIS:-arm64-v8a armeabi-v7a}"
 work="${CARGO_TARGET_DIR:-$here/target}"
 if [ "$ABIS" = "arm64-v8a armeabi-v7a" ]; then
-    out="$here/../dist/Resumo-androidtv.apk"
+    out="$here/../dist/Resumo-Beta-androidtv.apk"
 else
-    out="$here/../dist/Resumo-androidtv-${ABIS// /-}.apk"
+    out="$here/../dist/Resumo-Beta-androidtv-${ABIS// /-}.apk"
 fi
 
 # --- libVLC for Android ------------------------------------------------------

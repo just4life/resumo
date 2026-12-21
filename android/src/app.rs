@@ -1182,8 +1182,8 @@ impl PlayerApp {
             }
         }
         let title = match self.current_title() {
-            Some(t) => format!("{t} — Resumo"),
-            None => "Resumo".to_owned(),
+            Some(t) => format!("{t} — Resumo Beta"),
+            None => "Resumo Beta".to_owned(),
         };
         if title != self.window_title {
             self.window_title = title.clone();
@@ -1240,7 +1240,7 @@ impl PlayerApp {
         let n = self.playlist.items.len();
         let subtitle = match self.playlist.current {
             Some(i) if n > 1 => format!("{} из {n} · Resumo", i + 1),
-            _ => "Resumo".to_owned(),
+            _ => "Resumo Beta".to_owned(),
         };
         if playing {
             platform::request_notifications();
@@ -1462,7 +1462,7 @@ impl PlayerApp {
             let (logo, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
             self.paint_app_icon(ui.painter(), logo);
             ui.add_space(2.0);
-            ui.label(RichText::new("Resumo").size(12.5).color(theme::TEXT));
+            ui.label(RichText::new("Resumo Beta").size(12.5).color(theme::TEXT));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;

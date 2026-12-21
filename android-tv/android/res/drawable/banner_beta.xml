@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TV launchers can show only the banner. Keep the badge beside the TV label. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/banner" />
+    <item>
+        <vector android:width="320dp" android:height="180dp"
+            android:viewportWidth="640" android:viewportHeight="360">
+            <path android:fillColor="#FFCF65"
+                android:pathData="M386,210 H510 Q520,210 520,220 V254 Q520,264 510,264 H386 Q376,264 376,254 V220 Q376,210 386,210 Z" />
+            <group android:translateX="394" android:translateY="223">
+                <path android:fillColor="#111D30" android:fillType="evenOdd"
+                    android:pathData="M0,0 H12 C23,0 25,10 19,14 C27,18 23,28 13,28 H0 Z M6,5 V11 H12 C17,11 17,5 12,5 Z M6,16 V23 H13 C19,23 19,16 13,16 Z" />
+                <path android:fillColor="#111D30"
+                    android:pathData="M28,0 H48 V5 H34 V11 H46 V16 H34 V23 H48 V28 H28 Z M52,0 H76 V6 H67 V28 H61 V6 H52 Z" />
+                <path android:fillColor="#111D30" android:fillType="evenOdd"
+                    android:pathData="M77,28 L88,0 H96 L107,28 H100 L98,22 H86 L84,28 Z M88,17 H96 L92,6 Z" />
+            </group>
+        </vector>
+    </item>
+</layer-list>

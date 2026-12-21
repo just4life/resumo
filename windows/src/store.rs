@@ -1,7 +1,7 @@
 //! Small on-disk memory: where each video was stopped, plus a few settings.
 //!
-//! Files live in the per-user config folder (`%APPDATA%\Resumo`,
-//! `~/Library/Application Support/Resumo` or `~/.config/resumo`):
+//! Files live in the per-user config folder (`%APPDATA%\Resumo Beta`,
+//! `~/Library/Application Support/Resumo Beta` or `~/.config/resumo-beta`):
 //! `positions.tsv` holds `milliseconds<TAB>location` lines, newest last, and
 //! `settings.txt` holds `key=value` lines.
 
@@ -17,21 +17,14 @@ const END_MARGIN_MS: i64 = 15_000;
 
 pub fn config_dir() -> Option<PathBuf> {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let dir = if cfg!(windows) {
-        env("APPDATA").map(|d| d.join("Resumo"))
+    // The beta must never take over the stable or legacy profile.
+    if cfg!(windows) {
+        env("APPDATA").map(|d| d.join("Resumo Beta"))
     } else if cfg!(target_os = "macos") {
-        env("HOME").map(|h| h.join("Library/Application Support/Resumo"))
+        env("HOME").map(|h| h.join("Library/Application Support/Resumo Beta"))
     } else {
-        env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|h| h.join(".config"))).map(|d| d.join("resumo"))
-    };
-    // The player used to be called VPlayer: carry its history and settings over.
-    if let Some(dir) = &dir {
-        let old = dir.with_file_name(if cfg!(any(windows, target_os = "macos")) { "VPlayer" } else { "vplayer" });
-        if !dir.exists() && old.is_dir() {
-            let _ = std::fs::rename(&old, dir);
-        }
+        env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|h| h.join(".config"))).map(|d| d.join("resumo-beta"))
     }
-    dir
 }
 
 #[derive(Default)]

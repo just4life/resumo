@@ -2,14 +2,14 @@
 #
 # Publishing a release (Releases -> Draft a new release -> Publish) starts it;
 # a few minutes later the release gets:
-#   Resumo-windows-x64.zip          portable Windows version
-#   Resumo-Setup-<version>.exe/.zip Windows installer
-#   Resumo-android-arm64.apk        Android
-#   Resumo-androidtv.apk            Android TV (ARM 32 and 64 bit)
+#   Resumo-Beta-windows-x64.zip          portable Windows version
+#   Resumo-Beta-Setup-<version>.exe/.zip Windows installer
+#   Resumo-Beta-android-arm64.apk        Android
+#   Resumo-Beta-androidtv.apk            Android TV (ARM 32 and 64 bit)
 #
-# The installer is named after the release tag (tag 1.0 -> Resumo-Setup-1.0.exe).
+# The installer is named after the release tag (tag 1.0 -> Resumo-Beta-Setup-1.0.exe).
 # The APKs take their version from it too: tag 1.2.1 -> versionName 1.2.1,
-# versionCode 10201 (major*10000 + minor*100 + patch).
+# versionCode 10201. Beta tags append three digits for the beta number.
 #
 # It can also be run by hand (Actions -> Release builds -> Run workflow). With
 # a tag it builds the chosen branch and replaces that release's files with the
@@ -27,7 +27,7 @@ on:
   # Only the versioned release notes on beta opt this build into publication.
   push:
     branches: [beta]
-    paths: ['.github/beta/1.2.8-beta.1.md']
+    paths: ['.github/beta/1.2.8-beta.2.md']
   release:
     types: [published]
   workflow_dispatch:
@@ -45,7 +45,7 @@ env:
   # libVLC version from build-apk.sh.
   VLC_WINDOWS_VERSION: 3.0.24
   # The release being built, empty when there is none.
-  TAG: ${{ github.event_name == 'push' && '1.2.8-beta.1' || github.event.release.tag_name || inputs.tag }}
+  TAG: ${{ github.event_name == 'push' && '1.2.8-beta.2' || github.event.release.tag_name || inputs.tag }}
 
 jobs:
   windows:
@@ -79,9 +79,9 @@ jobs:
         with:
           name: windows
           path: |
-            windows/dist/Resumo-windows-x64.zip
-            windows/dist/Resumo-Setup-*.exe
-            windows/dist/Resumo-Setup-*.zip
+            windows/dist/Resumo-Beta-windows-x64.zip
+            windows/dist/Resumo-Beta-Setup-*.exe
+            windows/dist/Resumo-Beta-Setup-*.zip
           if-no-files-found: error
 
   android:
@@ -91,10 +91,12 @@ jobs:
       matrix:
         include:
           - name: android
+            package: org.resumo.app.beta
             dir: android
             targets: aarch64-linux-android
             secret: ANDROID_KEYSTORE_BASE64
           - name: android-tv
+            package: org.resumo.tv.beta
             dir: android-tv
             targets: aarch64-linux-android,armv7-linux-androideabi
             secret: ANDROIDTV_KEYSTORE_BASE64
@@ -118,12 +120,19 @@ jobs:
       # The APK's version (versionName, versionCode) comes from the tag.
       - run: VERSION="$TAG" bash android/build-apk.sh
         working-directory: ${{ matrix.dir }}
+      - name: Check that the signed APK installs separately
+        working-directory: ${{ matrix.dir }}
+        run: |
+          aapt2="$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -1)"
+          "$aapt2" dump badging dist/Resumo-Beta-*.apk > "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='${{ matrix.package }}'" "$RUNNER_TEMP/badging.txt"
+          grep -E "^application-label:'Resumo( TV)? Beta'$" "$RUNNER_TEMP/badging.txt"
       - run: rm -f ${{ matrix.dir }}/android/resumo.keystore
         if: always()
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: ${{ matrix.dir }}/dist/*.apk
+          path: ${{ matrix.dir }}/dist/Resumo-Beta-*.apk
           if-no-files-found: error
 
   publish:
@@ -148,19 +157,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          files=(dist/Resumo-windows-x64.zip "dist/Resumo-Setup-$TAG.exe" "dist/Resumo-Setup-$TAG.zip"
-                 dist/Resumo-android-arm64.apk dist/Resumo-androidtv.apk)
+          files=(dist/Resumo-Beta-windows-x64.zip "dist/Resumo-Beta-Setup-$TAG.exe" "dist/Resumo-Beta-Setup-$TAG.zip"
+                 dist/Resumo-Beta-android-arm64.apk dist/Resumo-Beta-androidtv.apk)
           for file in "${files[@]}"; do test -s "$file"; done
+          unzip -Z1 dist/Resumo-Beta-windows-x64.zip | grep -Fx 'Resumo-Beta/resumo-beta.exe'
           gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "Resumo $TAG" --notes-file ".github/beta/$TAG.md" "${files[@]}"
-      - name: Attach the files to the release
+            --title "Resumo Beta 2 (1.2.8-beta.2)" --notes-file ".github/beta/$TAG.md" "${files[@]}"
+      - name: Attach the files to an existing beta release
         if: github.event_name != 'push'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          # Never replace stable binaries with packages from the beta branch.
+          [[ "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]
+          test "$(gh release view "$TAG" --json isPrerelease --jq .isPrerelease)" = true
           # An installer left from an earlier build under another version name.
-          for old in $(gh release view "$TAG" --json assets --jq '.assets[].name' | grep '^Resumo-Setup-'); do
+          for old in $(gh release view "$TAG" --json assets --jq '.assets[].name' | grep '^Resumo-Beta-Setup-'); do
             [ -f "dist/$old" ] || gh release delete-asset "$TAG" "$old" --yes
           done
           gh release upload "$TAG" dist/* --clobber

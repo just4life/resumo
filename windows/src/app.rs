@@ -251,8 +251,8 @@ impl PlayerApp {
         let instance = Instance::new(&args)?;
         if let Some(file) = &log {
             let route = match &proxy {
-                Some(_) => format!("Resumo: libVLC goes through the proxy {}", crate::proxy::for_url("https://www.youtube.com/").map(|p| p.address).unwrap_or_default()),
-                None => "Resumo: no proxy found, libVLC connects directly".to_owned(),
+                Some(_) => format!("Resumo Beta: libVLC goes through the proxy {}", crate::proxy::for_url("https://www.youtube.com/").map(|p| p.address).unwrap_or_default()),
+                None => "Resumo Beta: no proxy found, libVLC connects directly".to_owned(),
             };
             let _ = instance.log_to(file, &route);
         }
@@ -1166,8 +1166,8 @@ impl PlayerApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         let title = match self.current_title() {
-            Some(t) => format!("{t} — Resumo"),
-            None => "Resumo".to_owned(),
+            Some(t) => format!("{t} — Resumo Beta"),
+            None => "Resumo Beta".to_owned(),
         };
         // Only on change: on Windows every title update repaints the window frame.
         if title != self.window_title {
@@ -1521,7 +1521,7 @@ impl PlayerApp {
             let (logo, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
             self.paint_app_icon(ui.painter(), logo);
             ui.add_space(2.0);
-            ui.label(RichText::new("Resumo").size(12.5).color(theme::TEXT));
+            ui.label(RichText::new("Resumo Beta").size(12.5).color(theme::TEXT));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;

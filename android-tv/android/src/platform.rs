@@ -502,7 +502,7 @@ fn pip_params<'a>(
 }
 
 /// Broadcast sent by the pause/play button on the small window.
-const PIP_ACTION: &str = "org.resumo.app.PIP_PLAY_PAUSE";
+const PIP_ACTION: &str = "org.resumo.tv.beta.PIP_PLAY_PAUSE";
 
 /// What receives [`PIP_ACTION`], and the intent the button sends.
 struct PipButton {

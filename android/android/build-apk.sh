@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds Resumo for Android (arm64-v8a) into ../dist/Resumo-android-arm64.apk.
-# ABI=x86_64 builds ../dist/Resumo-android-x86_64.apk instead (for an emulator).
+# Builds Resumo for Android (arm64-v8a) into ../dist/Resumo-Beta-android-arm64.apk.
+# ABI=x86_64 builds ../dist/Resumo-Beta-android-x86_64.apk instead (for an emulator).
 #
 # Needs: Rust with the aarch64-linux-android target, the Android SDK
 # (build-tools and a platform) and the NDK. Paths come from:
@@ -9,7 +9,7 @@
 #   VLC_AAR             libvlc-all .aar file     (default: downloaded from Maven Central)
 #   VERSION             app version, e.g. a release tag "1.2.1" or "v1.2.1"
 #                       (default: versionName/versionCode from AndroidManifest.xml).
-#                       versionCode becomes major*10000 + minor*100 + patch.
+#                       The beta sequence occupies the last three digits of versionCode.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -34,6 +34,9 @@ if [ -n "$VERSION" ]; then
         echo "VERSION=$VERSION does not start with a number" >&2
         exit 1
     fi
+    if [[ "$VERSION" =~ -beta\.([0-9]{1,3})$ ]]; then
+        version_code=$((version_code * 1000 + 10#${BASH_REMATCH[1]}))
+    fi
     version_args=(--replace-version --version-name "$VERSION" --version-code "$version_code")
     echo "Version $VERSION (versionCode $version_code)"
 fi
@@ -45,7 +48,7 @@ case "$ABI" in
 esac
 TRIPLE_ENV="$(echo "$triple" | tr 'a-z-' 'A-Z_')"
 work="${CARGO_TARGET_DIR:-$here/target}"
-out="$here/../dist/Resumo-android-$suffix.apk"
+out="$here/../dist/Resumo-Beta-android-$suffix.apk"
 
 # --- libVLC for Android ------------------------------------------------------
 vlc_dir="$work/libvlc-$VLC_VERSION"

@@ -35,8 +35,8 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Resumo")
-            .with_app_id("resumo")
+            .with_title("Resumo Beta")
+            .with_app_id("resumo-beta")
             .with_inner_size([1180.0, 700.0])
             .with_min_inner_size(app::MIN_WINDOW)
             .with_decorations(false)
@@ -46,7 +46,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "Resumo",
+        "Resumo Beta",
         options,
         Box::new(move |cc| {
             let app = app::PlayerApp::new(cc, files)
