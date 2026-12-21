@@ -1,0 +1,83 @@
+name: Publish Resumo TV 1.2.8
+on:
+  push:
+    branches: [release/android-tv-1.2.8]
+    paths: [.github/workflows/publish-tv-1.2.8.yml]
+
+env:
+  SOURCE: 82562257ecf2f81063a8ab78679a1f9a5d4e9469
+  VERSION: 1.2.8
+
+jobs:
+  signed-apk:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: android-tv/android
+      - name: Require the established TV signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROIDTV_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64"
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > android-tv/android/resumo.keystore
+          test -s android-tv/android/resumo.keystore
+      - run: bash android/build-apk.sh
+        working-directory: android-tv
+      - if: always()
+        run: rm -f android-tv/android/resumo.keystore
+      - name: Check identity, architecture and production certificate
+        run: |
+          tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          apk=android-tv/dist/Resumo-androidtv.apk
+          "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/metadata"
+          grep -F "package: name='org.resumo.tv' versionCode='10208' versionName='1.2.8'" "$RUNNER_TEMP/metadata"
+          grep -Fx "application-label:'Resumo TV'" "$RUNNER_TEMP/metadata"
+          unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libresumo.so'
+          unzip -Z1 "$apk" | grep -Fx 'lib/armeabi-v7a/libresumo.so'
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/certs"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 170ed511813a20cf480b7f4644f3fa7099a77c527edc474d83ecb62c4e73614b' "$RUNNER_TEMP/certs"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-tv-1.2.8
+          path: android-tv/dist/Resumo-androidtv.apk
+          if-no-files-found: error
+
+  publish:
+    needs: signed-apk
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-tv-1.2.8
+      - name: Publish only the stable television package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/vplayer" --jq .object.sha)" = "$SOURCE"
+          test -s Resumo-androidtv.apk
+          cat > notes.md <<'NOTES'
+          Стабильное обновление **только для Android TV**. Установите `Resumo-androidtv.apk` поверх Resumo TV 1.2.7. Бета-версия останется отдельным приложением.
+
+          ## Что изменилось
+
+          - При переходе к следующей серии плеер применяет выбранный масштаб после начала воспроизведения. Это помогает при медленном открытии видео по сети или с диска.
+          - Исправлены пропорции видео с неквадратными пикселями и служебными отступами по краям кадра.
+          - Убраны лишние изменения высоты видеослоя. Во время воспроизведения интерфейс реже перерисовывается.
+
+          Поддерживаются ARM 32 и 64 бит. Для телефона и Windows актуальной остаётся [версия 1.2.7](https://github.com/just4life/resumo/releases/tag/1.2.7).
+          NOTES
+          gh release create "$VERSION" --target "$SOURCE" --latest --title "Resumo TV $VERSION" --notes-file notes.md Resumo-androidtv.apk
