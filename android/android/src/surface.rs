@@ -148,9 +148,8 @@ struct VideoView {
     view: GlobalRef,
     /// Where it was last put (window pixels), and the window's size then.
     placed: Option<([i32; 4], (i32, i32))>,
-    /// Placements until it is placed again anyway: what it is placed in can
-    /// move on its own (see `place_layer`).
-    recheck: u32,
+    /// When to check insets again even if the picture has not moved.
+    recheck_at: Instant,
     /// When `AWindow` was last checked for being attached. By the clock,
     /// not in frames: frames come seldom while nothing moves on screen.
     checked: Option<Instant>,
@@ -259,7 +258,7 @@ impl SurfaceVideo {
                 awindow,
                 listener,
                 video: layer(video, video_oes),
-                view: view.map(|view| VideoView { view, placed: None, recheck: 0, checked: None, copier: None }),
+                view: view.map(|view| VideoView { view, placed: None, recheck_at: Instant::now(), checked: None, copier: None }),
                 subs: layer(subs, subs_oes),
                 matrix,
                 program,
@@ -289,12 +288,15 @@ impl SurfaceVideo {
         let rect = [x, y, (w as f32 / vis_w).round() as i32, (h as f32 / vis_h).round() as i32];
         let window = self.window;
         let Some(v) = &mut self.view else { return };
-        v.recheck = v.recheck.saturating_sub(1);
-        if v.placed == Some((rect, window)) && v.recheck > 0 {
+        let now = Instant::now();
+        let changed = v.placed != Some((rect, window));
+        if !changed && now < v.recheck_at {
             return;
         }
         v.placed = Some((rect, window));
-        v.recheck = 10;
+        // The parent can finish moving after a PiP transition or rotation.
+        // Check once more soon, then back off for a stable window.
+        v.recheck_at = now + if changed { Duration::from_millis(400) } else { Duration::from_secs(2) };
         let view = v.view.clone();
         platform::on_main_thread(move || {
             platform::with_env(|env, activity| {
@@ -341,6 +343,7 @@ impl SurfaceVideo {
         v.checked = Some(Instant::now());
         let attached = platform::with_env(|env, _| env.call_method(self.awindow.as_obj(), "areViewsAttached", "()Z", &[])?.z());
         if attached == Some(false) {
+            v.placed = None;
             let ok = attach_views(&self.awindow, &self.listener, &v.view, &self.subs.st);
             log::info!("video layer given back before playing: {ok}");
         }
@@ -351,11 +354,19 @@ impl SurfaceVideo {
         self.awindow.as_obj().as_raw() as *mut _
     }
 
+    /// The window can gain or lose its margins without changing size.
+    pub fn invalidate_placement(&mut self) {
+        if let Some(v) = &mut self.view {
+            v.placed = None;
+        }
+    }
+
     /// A new media: nothing of it is on screen yet.
     pub fn reset(&mut self) {
         self.has_picture = false;
         self.has_subtitles = false;
         self.layout = None;
+        self.invalidate_placement();
     }
 
     /// The picture's size as it is to be shown (pixel shape applied), once
@@ -406,6 +417,7 @@ impl SurfaceVideo {
                 v.checked = Some(Instant::now());
                 let attached = platform::with_env(|env, _| env.call_method(self.awindow.as_obj(), "areViewsAttached", "()Z", &[])?.z());
                 if attached == Some(false) {
+                    v.placed = None;
                     reattached = attach_views(&self.awindow, &self.listener, &v.view, &self.subs.st);
                 }
             }
