@@ -46,7 +46,9 @@ jobs:
           unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libresumo.so'
           unzip -Z1 "$apk" | grep -Fx 'lib/armeabi-v7a/libresumo.so'
           "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/certs"
-          grep -Fx 'Signer #1 certificate SHA-256 digest: 170ed511813a20cf480b7f4644f3fa7099a77c527edc474d83ecb62c4e73614b' "$RUNNER_TEMP/certs"
+          # Build Tools 37 prefixes the digest with "V3.0 Signer:".
+          digest="$(awk '/certificate SHA-256 digest:/ {print $NF}' "$RUNNER_TEMP/certs" | sort -u)"
+          test "$digest" = "170ed511813a20cf480b7f4644f3fa7099a77c527edc474d83ecb62c4e73614b"
       - uses: actions/upload-artifact@v4
         with:
           name: android-tv-1.2.8
