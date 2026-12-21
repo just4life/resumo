@@ -24,6 +24,10 @@
 name: Release builds
 
 on:
+  # Only the versioned release notes on beta opt this build into publication.
+  push:
+    branches: [beta]
+    paths: ['.github/beta/1.2.8-beta.1.md']
   release:
     types: [published]
   workflow_dispatch:
@@ -41,7 +45,7 @@ env:
   # libVLC version from build-apk.sh.
   VLC_WINDOWS_VERSION: 3.0.24
   # The release being built, empty when there is none.
-  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  TAG: ${{ github.event_name == 'push' && '1.2.8-beta.1' || github.event.release.tag_name || inputs.tag }}
 
 jobs:
   windows:
@@ -123,17 +127,34 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'release' || inputs.tag != ''
+    if: github.event_name == 'release' || inputs.tag != '' || (github.event_name == 'push' && github.ref == 'refs/heads/beta')
     needs: [windows, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push'
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/beta
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Publish the beta without replacing the stable release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          files=(dist/Resumo-windows-x64.zip "dist/Resumo-Setup-$TAG.exe" "dist/Resumo-Setup-$TAG.zip"
+                 dist/Resumo-android-arm64.apk dist/Resumo-androidtv.apk)
+          for file in "${files[@]}"; do test -s "$file"; done
+          gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Resumo $TAG" --notes-file ".github/beta/$TAG.md" "${files[@]}"
       - name: Attach the files to the release
+        if: github.event_name != 'push'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
