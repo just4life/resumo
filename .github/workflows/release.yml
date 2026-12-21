@@ -52,7 +52,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 nsis zip
+      - name: Install Windows build tools
+        timeout-minutes: 5
+        run: |
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 install -y --no-install-recommends gcc-mingw-w64-x86-64-posix nsis zip
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
@@ -85,6 +89,8 @@ jobs:
           if-no-files-found: error
 
   android:
+    # Only the packaging retry immediately following beta.2 reuses signed APKs.
+    if: github.event.before != '970ddb2fcef0f7e759f4a9c3428eff86f7fa6f2e'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -136,11 +142,15 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'release' || inputs.tag != '' || (github.event_name == 'push' && github.ref == 'refs/heads/beta')
+    if: >-
+      !cancelled() && needs.windows.result == 'success' &&
+      (needs.android.result == 'success' || (needs.android.result == 'skipped' && github.event.before == '970ddb2fcef0f7e759f4a9c3428eff86f7fa6f2e')) &&
+      (github.event_name == 'release' || inputs.tag != '' || (github.event_name == 'push' && github.ref == 'refs/heads/beta'))
     needs: [windows, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'push'
@@ -151,6 +161,20 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Reuse the two signed beta.2 packages from the original build
+        if: needs.android.result == 'skipped'
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50895837677
+          pattern: android*
+          merge-multiple: true
+          path: dist
+      - name: Verify the original beta.2 binaries
+        if: needs.android.result == 'skipped'
+        run: |
+          echo 'b4030577c9908a7a804a8a56957ad59314e94a65c75e4d91e130506b9e985ac7  dist/Resumo-Beta-android-arm64.apk' | sha256sum -c -
+          echo '048d910934ff533c2a73d292707029b6e40093e4c318cd7b9db11527799509c2  dist/Resumo-Beta-androidtv.apk' | sha256sum -c -
       - name: Publish the beta without replacing the stable release
         if: github.event_name == 'push'
         env:
@@ -161,6 +185,10 @@ jobs:
                  dist/Resumo-Beta-android-arm64.apk dist/Resumo-Beta-androidtv.apk)
           for file in "${files[@]}"; do test -s "$file"; done
           unzip -Z1 dist/Resumo-Beta-windows-x64.zip | grep -Fx 'Resumo-Beta/resumo-beta.exe'
+          # A delayed Windows runner might already have finished publication.
+          if gh release view "$TAG" --json isPrerelease --jq .isPrerelease | grep -Fx true; then
+            exit 0
+          fi
           gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --latest=false \
             --title "Resumo Beta 2 (1.2.8-beta.2)" --notes-file ".github/beta/$TAG.md" "${files[@]}"
       - name: Attach the files to an existing beta release
