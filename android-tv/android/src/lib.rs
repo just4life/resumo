@@ -20,6 +20,8 @@ mod http;
 mod lan;
 #[path = "../../src/live.rs"]
 mod live;
+#[path = "../../src/layer.rs"]
+mod layer;
 mod platform;
 mod readahead;
 mod barprobe;

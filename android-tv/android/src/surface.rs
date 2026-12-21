@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use eframe::glow::{self, HasContext};
 use jni::objects::{GlobalRef, JFloatArray, JObject, JValue};
 
+use crate::layer::VideoLayout;
 use crate::platform;
 
 const TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
@@ -33,19 +34,17 @@ const TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
 const ATTACH_CHECK: Duration = Duration::from_millis(300);
 
 /// Biggest picture kept: the TV's window is drawn at no more than 1080p.
-/// When to move the layer a little after a new video is opened, in
-/// milliseconds (see [`SurfaceVideo::reset`]).
-const NUDGES: [u64; 6] = [500, 1500, 3000, 5000, 8000, 12000];
-
 const MAX_W: u32 = 1920;
 const MAX_H: u32 = 1080;
 
 const VERTEX: &str = r#"#version 100
 attribute vec2 pos;
 uniform mat4 st;
+uniform vec2 vis;
 varying vec2 uv;
 void main() {
-    uv = (st * vec4(pos, 0.0, 1.0)).xy;
+    vec2 p = vec2(pos.x * vis.x, 1.0 - (1.0 - pos.y) * vis.y);
+    uv = (st * vec4(p, 0.0, 1.0)).xy;
     // Top row first, the way egui's textures are.
     gl_Position = vec4(pos.x * 2.0 - 1.0, 1.0 - pos.y * 2.0, 0.0, 1.0);
 }
@@ -116,8 +115,6 @@ struct VideoView {
     /// When `AWindow` was last checked for being attached. By the clock,
     /// not in frames: frames come seldom while nothing moves on screen.
     checked: Option<Instant>,
-    /// When to move it a little (see [`SurfaceVideo::reset`]).
-    nudges: Vec<Instant>,
 }
 
 pub struct SurfaceVideo {
@@ -131,6 +128,7 @@ pub struct SurfaceVideo {
     program: glow::Program,
     quad: glow::Buffer,
     window: (i32, i32),
+    layout: Option<VideoLayout>,
     /// A picture of the current media has arrived.
     pub has_picture: bool,
     pub has_subtitles: bool,
@@ -217,12 +215,13 @@ impl SurfaceVideo {
                 awindow,
                 listener,
                 video: layer(video, video_oes),
-                view: view.map(|view| VideoView { view, rect: None, checked: None, nudges: Vec::new() }),
+                view: view.map(|view| VideoView { view, rect: None, checked: None }),
                 subs: layer(subs, subs_oes),
                 matrix,
                 program,
                 quad,
                 window,
+                layout: None,
                 has_picture: false,
                 has_subtitles: false,
             })
@@ -237,13 +236,11 @@ impl SurfaceVideo {
 
     /// Puts the video layer at `rect` (window pixels: the whole picture,
     /// even where it is cut off), if it isn't there already.
-    pub fn place_layer(&mut self, mut rect: [i32; 4]) {
+    pub fn place_layer(&mut self, rect: [i32; 4]) {
+        let (vis_w, vis_h) = self.layout.map_or((1.0, 1.0), |l| l.visible());
+        let [x, y, w, h] = rect;
+        let rect = [x, y, (w as f32 / vis_w).round() as i32, (h as f32 / vis_h).round() as i32];
         let Some(v) = &mut self.view else { return };
-        if v.nudges.first().is_some_and(|t| Instant::now() >= *t) {
-            v.nudges.remove(0);
-            // Two pixels taller until the next frame puts it back.
-            rect[3] += 2;
-        }
         if v.rect == Some(rect) {
             return;
         }
@@ -269,6 +266,7 @@ impl SurfaceVideo {
     /// one before isn't lost on the next.
     pub fn place_layer_whole(&mut self) {
         if self.window.0 > 0 && self.window.1 > 0 {
+            self.layout = None;
             self.place_layer([0, 0, self.window.0, self.window.1]);
         }
     }
@@ -282,6 +280,7 @@ impl SurfaceVideo {
         v.checked = Some(Instant::now());
         let attached = platform::with_env(|env, _| env.call_method(self.awindow.as_obj(), "areViewsAttached", "()Z", &[])?.z());
         if attached == Some(false) {
+            v.rect = None;
             let ok = attach_views(&self.awindow, &self.listener, &v.view, &self.subs.st);
             log::info!("video layer given back before playing: {ok}");
         }
@@ -296,23 +295,27 @@ impl SurfaceVideo {
     pub fn reset(&mut self) {
         self.has_picture = false;
         self.has_subtitles = false;
-        // Some TVs place a new video by the layer's size only when it changes
-        // after the decoder started, as it does for the first video: the zoom
-        // was lost on the next episode. The layer goes whole at once, so the
-        // next placement is a real change (as when the zoom is switched off
-        // and on by hand), and then it is nudged a few times while the video
-        // starts, so the layer is placed afresh for it.
-        self.place_layer_whole();
-        if let Some(v) = &mut self.view {
-            let now = Instant::now();
-            v.nudges = NUDGES.iter().map(|ms| now + Duration::from_millis(*ms)).collect();
-        }
+        self.layout = None;
     }
 
-    /// A nudge is still scheduled: the UI must keep the frames coming, or
-    /// the nudges would only run when something else repaints.
-    pub fn nudge_pending(&self) -> bool {
-        self.view.as_ref().is_some_and(|v| !v.nudges.is_empty())
+    /// The visible picture with its sample aspect ratio applied.
+    pub fn picture_size(&self) -> Option<(f32, f32)> {
+        self.layout.map(|l| l.picture_size())
+    }
+
+    /// Read the most recent layout reported to libVLC's VideoHelper.
+    fn read_layout(&self) -> Option<VideoLayout> {
+        platform::with_env(|env, _| {
+            let l = self.listener.as_obj();
+            let mut get = |name: &str| env.get_field(l, name, "I").and_then(|v| v.i());
+            Ok(VideoLayout {
+                width: get("mVideoWidth")?,
+                height: get("mVideoHeight")?,
+                visible_width: get("mVideoVisibleWidth")?,
+                visible_height: get("mVideoVisibleHeight")?,
+                sar: (get("mVideoSarNum")?, get("mVideoSarDen")?),
+            })
+        })
     }
 
     /// Takes the newest frames from the decoder (`video` is the picture's
@@ -325,6 +328,7 @@ impl SurfaceVideo {
                 Ok(())
             });
         }
+        self.layout = video.and_then(|size| self.read_layout().filter(|l| l.matches(size)));
         let size = video.map(|(w, h)| fit(w, h)).unwrap_or((MAX_W, MAX_H));
         let mode = if hdr { 1 } else { 0 };
         let mut reattached = false;
@@ -335,6 +339,7 @@ impl SurfaceVideo {
                 v.checked = Some(Instant::now());
                 let attached = platform::with_env(|env, _| env.call_method(self.awindow.as_obj(), "areViewsAttached", "()Z", &[])?.z());
                 if attached == Some(false) {
+                    v.rect = None;
                     reattached = attach_views(&self.awindow, &self.listener, &v.view, &self.subs.st);
                 }
             }
@@ -345,7 +350,10 @@ impl SurfaceVideo {
         if self.update(gl, frame, false, subs_size, 2) {
             self.has_subtitles = true;
         }
-        let real = video.map(|(w, h)| (w as f32, h as f32)).unwrap_or((size.0 as f32, size.1 as f32));
+        let real = self
+            .picture_size()
+            .or(video.map(|(w, h)| (w as f32, h as f32)))
+            .unwrap_or((size.0 as f32, size.1 as f32));
         Shown {
             picture: self.video.id.filter(|_| self.has_picture).map(|id| (id, real)),
             subtitles: self.subs.id.filter(|_| self.has_subtitles),
@@ -399,6 +407,9 @@ impl SurfaceVideo {
             gl.bind_texture(TEXTURE_EXTERNAL_OES, Some(layer.oes));
             gl.uniform_1_i32(gl.get_uniform_location(self.program, "tex").as_ref(), 0);
             gl.uniform_1_i32(gl.get_uniform_location(self.program, "mode").as_ref(), mode);
+            // Subtitle textures use the entire window, without video padding.
+            let (vw, vh) = if video { self.layout.map_or((1.0, 1.0), |l| l.visible()) } else { (1.0, 1.0) };
+            gl.uniform_2_f32(gl.get_uniform_location(self.program, "vis").as_ref(), vw, vh);
             gl.uniform_matrix_4_f32_slice(gl.get_uniform_location(self.program, "st").as_ref(), false, &m);
             let pos = gl.get_attrib_location(self.program, "pos").unwrap_or(0);
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.quad));

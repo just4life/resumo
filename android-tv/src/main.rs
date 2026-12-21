@@ -6,6 +6,8 @@ mod app;
 mod chat;
 mod crop;
 mod http;
+#[cfg(test)]
+mod layer;
 mod live;
 mod playlist;
 mod sites;

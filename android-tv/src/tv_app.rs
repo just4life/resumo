@@ -11,6 +11,7 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Stroke, Ui};
 use super::{format_time, live_label, track_name, trim_float, BarSearch, PlayerApp, LIVE_COLOR, SPEEDS};
 use crate::browser::{Action, Browser, Outcome};
 use crate::crop;
+use crate::layer::LayerZoomSync;
 use crate::platform;
 use crate::playlist::Repeat;
 use crate::theme::{self, Icon};
@@ -823,9 +824,17 @@ impl PlayerApp {
 
         if self.video_id.is_some() || layer {
             let (w, h) = self.frame_size;
-            let uv = self.eased_picture_uv(ctx);
+            let holding_fit = layer && self.android.layer_zoom_sync != LayerZoomSync::Idle;
+            let uv = if holding_fit {
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))
+            } else if layer {
+                // Each UV change would resize the SurfaceView on the UI thread.
+                self.picture_uv()
+            } else {
+                self.eased_picture_uv(ctx)
+            };
             let aspect = (uv.width() * w) / (uv.height() * h);
-            let zoom = if self.android.layer_fill_at.is_some() { Zoom::Fit } else { self.android.view.zoom };
+            let zoom = if holding_fit { Zoom::Fit } else { self.android.view.zoom };
             let target = zoom.place(screen, aspect);
             if let Some(id) = self.video_id.filter(|_| !layer) {
                 let mut clipped = p.clone();
@@ -1278,14 +1287,11 @@ impl PlayerApp {
                 g.reset();
             }
         }
-        // Keep the new video whole until it is playing, then apply the chosen
-        // zoom once. There is no wrong zoom and no visible Fit -> Fill detour.
-        let now = Instant::now();
-        if size.is_some() && self.player.is_playing() && self.android.layer_fill_at.is_some_and(|t| now >= t) {
-            self.android.layer_fill_at = None;
-        }
-        if self.android.layer_fill_at.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        let playing = self.player.is_playing();
+        if self.android.layer_zoom_sync != LayerZoomSync::Idle {
+            let ready = playing && size.is_some();
+            let started = ready && (self.is_live() || self.player.time() > 0);
+            self.android.layer_zoom_sync.update(Instant::now(), ready, started);
         }
         if self.android.hdr.is_none() && size.is_some() {
             self.android.hdr = Some(self.looks_hdr());
@@ -1296,19 +1302,17 @@ impl PlayerApp {
         let window = ((r.width() * ppp).round() as i32, (r.height() * ppp).round() as i32);
         let Some(gpu) = &mut self.android.gpu else { return };
         let shown = gpu.frame(&gl, frame, window, size, hdr);
-        self.android.layer_picture = gpu.is_layer() && size.is_some();
+        let layer = gpu.is_layer();
+        let layer_size = gpu.picture_size().or(size.map(|(w, h)| (w as f32, h as f32)));
+        self.android.layer_picture = layer && size.is_some();
         if size.is_none() {
             gpu.place_layer_whole();
         }
         if shown.reattached {
             self.player.restart_video();
         }
-        // The layer nudges run on UI frames: keep them coming until done.
-        if self.android.gpu.as_ref().is_some_and(|g| g.nudge_pending()) {
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
-        if let Some((w, h)) = size.filter(|_| self.android.layer_picture) {
-            self.frame_size = (w as f32, h as f32);
+        if let Some(s) = layer_size.filter(|_| self.android.layer_picture) {
+            self.frame_size = s;
         }
         self.android.gpu_picture = shown.picture;
         self.android.gpu_subtitles = shown.subtitles;
@@ -1316,9 +1320,13 @@ impl PlayerApp {
             self.video_id = Some(id);
             self.frame_size = s;
         }
-        // No callback says a frame is ready: look for one every frame.
-        if self.player.is_playing() {
-            ctx.request_repaint();
+        // On the video layer only the subtitles need to be drawn by egui.
+        if playing {
+            if layer {
+                ctx.request_repaint_after(Duration::from_millis(40));
+            } else {
+                ctx.request_repaint();
+            }
         } else {
             // Opening or paused: the layer is still looked after (given back
             // after the app was in the background, placed for a new video).

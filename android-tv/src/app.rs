@@ -21,6 +21,8 @@ use crate::history::History;
 #[cfg(target_os = "android")]
 use crate::lan;
 #[cfg(target_os = "android")]
+use crate::layer::LayerZoomSync;
+#[cfg(target_os = "android")]
 use crate::platform;
 use crate::playlist::{self, Playlist, Repeat};
 use crate::sites::{self, Site};
@@ -216,9 +218,8 @@ struct AndroidState {
     /// The decoder's picture size last seen: on the video layer no frames
     /// reach `gpu_serial`, so a new video there shows up as a size change.
     layer_size: Option<(u32, u32)>,
-    /// Keep a new video whole until this time, then apply the chosen zoom.
-    /// The single late resize avoids the TV's stale-surface geometry.
-    layer_fill_at: Option<Instant>,
+    /// Keeps the layer whole until the new decoder has started.
+    layer_zoom_sync: LayerZoomSync,
     /// When to close the app after the video output was switched.
     exit_at: Option<Instant>,
 }
@@ -392,7 +393,7 @@ impl PlayerApp {
                 hdr: None,
                 gpu_serial: 0,
                 layer_size: None,
-                layer_fill_at: None,
+                layer_zoom_sync: LayerZoomSync::Idle,
                 exit_at: None,
             },
         };
@@ -516,8 +517,6 @@ impl PlayerApp {
         let source = address.unwrap_or(&location).to_owned();
         #[cfg(target_os = "android")]
         let title = item.title.clone();
-        #[cfg(target_os = "android")]
-        let had_video = self.is_active();
         self.remember_position();
         self.ended = false;
         self.player.stop();
@@ -572,13 +571,11 @@ impl PlayerApp {
         self.resume_at = if self.live.expects_live() { None } else { self.store.position(&location) };
         #[cfg(target_os = "android")]
         {
-            self.android.layer_fill_at = None;
+            self.android.layer_zoom_sync = LayerZoomSync::Idle;
             if let Some(g) = &mut self.android.gpu {
                 g.ensure_attached();
-                // Keep the next episode whole from the outset. Once it plays,
-                // one switch to the chosen zoom is enough: no detour back.
-                if had_video && g.is_layer() && self.android.view.zoom != Zoom::Fit {
-                    self.android.layer_fill_at = Some(Instant::now() + Duration::from_secs(2));
+                if g.is_layer() && self.android.view.zoom != Zoom::Fit {
+                    self.android.layer_zoom_sync = LayerZoomSync::WaitForPlayback(None);
                 }
             }
         }
@@ -642,6 +639,7 @@ impl PlayerApp {
         #[cfg(target_os = "android")]
         {
             self.android.probe = None;
+            self.android.layer_zoom_sync = LayerZoomSync::Idle;
             // The next film starts whole; P+ and the playlist keep the zoom
             // for the rest of a series, since they don't stop.
             self.android.view.zoom = Zoom::Fit;
@@ -949,7 +947,7 @@ impl PlayerApp {
     #[cfg(target_os = "android")]
     fn set_zoom(&mut self, zoom: Zoom) {
         // A manual choice cancels the delayed automatic zoom.
-        self.android.layer_fill_at = None;
+        self.android.layer_zoom_sync = LayerZoomSync::Idle;
         // Bars are looked for again whenever cutting is turned on.
         if zoom != Zoom::Fit && !self.cuts_bars() && self.texture.is_none() {
             self.search_bars_again();
