@@ -9,6 +9,7 @@ license = "GPL-2.0-or-later"
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.37"
 png = "0.18"
+url = "2"
 rfd = "0.17"
 ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs"] }
 # The same TLS that ureq brings, used directly for the chat's WebSocket.
