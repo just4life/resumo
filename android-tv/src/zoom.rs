@@ -213,22 +213,22 @@ impl BarFinder {
     }
 
     /// Looks at the newest frame now and then (while paused, the same frame
-    /// again, which confirms itself).
-    pub fn update(&mut self, sink: &VideoSink) {
+    /// again, which confirms itself). Returns true on a newly confirmed crop.
+    pub fn update(&mut self, sink: &VideoSink) -> bool {
         if self.checked.elapsed() < CHECK_EVERY {
-            return;
+            return false;
         }
         self.checked = Instant::now();
         let Some(found) = sink.with_frame(|f| (f.width > 0).then(|| find_bars(&f.pixels, f.width, f.height))) else {
-            return;
+            return false;
         };
         let Some(found) = found else {
             self.candidate = None;
-            return;
+            return false;
         };
         if close(found, self.found) {
             self.candidate = None;
-            return;
+            return false;
         }
         match self.candidate {
             Some(c) if close(c, found) => self.streak += 1,
@@ -240,7 +240,9 @@ impl BarFinder {
         if self.streak >= CONFIRMATIONS {
             self.found = found;
             self.candidate = None;
+            return true;
         }
+        false
     }
 }
 

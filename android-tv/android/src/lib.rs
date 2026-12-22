@@ -12,6 +12,8 @@ mod browser;
 mod chat;
 #[path = "../../src/crop.rs"]
 mod crop;
+#[path = "../../src/episode.rs"]
+mod episode;
 #[path = "../../src/history.rs"]
 mod history;
 #[path = "../../src/http.rs"]

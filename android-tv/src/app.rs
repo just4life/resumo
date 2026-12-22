@@ -200,6 +200,7 @@ struct AndroidState {
     view: ViewSettings,
     /// Black bars in the picture itself, cut unless it is shown whole.
     bars: BarFinder,
+    episode: crate::episode::Session,
     /// Looks for them when the app doesn't get the pixels (see `barprobe`).
     probe: Option<crate::barprobe::BarProbe>,
     bar_search: BarSearch,
@@ -383,6 +384,7 @@ impl PlayerApp {
                 history: History::load(),
                 view,
                 bars: BarFinder::default(),
+                episode: Default::default(),
                 probe: None,
                 bar_search: BarSearch::NotYet,
                 tv: tv_app::TvState::default(),
@@ -423,6 +425,12 @@ impl PlayerApp {
             self.player.stop();
             self.events.reset();
             self.sink.clear();
+            #[cfg(target_os = "android")]
+            {
+                self.android.probe = None;
+                self.android.episode = Default::default();
+                self.android.tv.reset_episode();
+            }
             self.playlist.current = Some(index);
             self.selected = Some(index);
             self.seek_drag = None;
@@ -559,6 +567,8 @@ impl PlayerApp {
         self.selected = Some(index);
         #[cfg(target_os = "android")]
         {
+            self.android.episode.open(&location);
+            self.android.tv.reset_episode();
             self.android.bars.reset();
             self.android.probe = None;
             self.android.bar_search = BarSearch::NotYet;
@@ -639,11 +649,23 @@ impl PlayerApp {
         #[cfg(target_os = "android")]
         {
             self.android.probe = None;
+            self.android.episode = Default::default();
+            self.android.tv.reset_episode();
             self.android.layer_zoom_sync = LayerZoomSync::Idle;
             // The next film starts whole; P+ and the playlist keep the zoom
             // for the rest of a series, since they don't stop.
             self.android.view.zoom = Zoom::Fit;
         }
+    }
+
+    // The remote's skip-credits action and the natural end use the same
+    // history and resume rules.
+    fn finish_episode(&mut self) {
+        if let Some(item) = self.playlist.current.and_then(|i| self.playlist.items.get(i)) {
+            self.store.finish(&item.location);
+        }
+        self.ended = true;
+        self.next(true);
     }
 
     fn next(&mut self, auto: bool) {
@@ -728,6 +750,20 @@ impl PlayerApp {
         self.set_crop(modes[i]);
     }
 
+    fn choose_audio(&mut self, id: i32) {
+        if self.player.set_audio_track(id) {
+            #[cfg(target_os = "android")]
+            self.android.episode.audio.remember(&self.player.episode_tracks(false), id);
+        }
+    }
+
+    fn choose_subtitles(&mut self, id: i32) {
+        if self.player.set_subtitle_track(id) {
+            #[cfg(target_os = "android")]
+            self.android.episode.subtitles.remember(&self.player.episode_tracks(true), id);
+        }
+    }
+
     fn cycle_audio(&mut self) {
         let tracks: Vec<_> = self.player.audio_tracks().into_iter().filter(|t| t.id >= 0).collect();
         if tracks.is_empty() {
@@ -735,7 +771,7 @@ impl PlayerApp {
         }
         let cur = self.player.audio_track();
         let i = tracks.iter().position(|t| t.id == cur).map_or(0, |i| (i + 1) % tracks.len());
-        self.player.set_audio_track(tracks[i].id);
+        self.choose_audio(tracks[i].id);
         self.notify(format!("Аудио: {}", tracks[i].name));
     }
 
@@ -747,7 +783,7 @@ impl PlayerApp {
         }
         let cur = self.player.subtitle_track();
         let i = tracks.iter().position(|t| t.id == cur).map_or(0, |i| (i + 1) % tracks.len());
-        self.player.set_subtitle_track(tracks[i].id);
+        self.choose_subtitles(tracks[i].id);
         self.notify(format!("Субтитры: {}", track_name(&tracks[i])));
     }
 
@@ -778,6 +814,11 @@ impl PlayerApp {
 
     fn load_subtitle(&mut self, path: &std::path::Path) {
         if self.player.add_subtitle_file(&vlc::path_to_uri(path)) {
+            // A manually loaded file belongs to this episode only.
+            #[cfg(target_os = "android")]
+            {
+                self.android.episode.subtitles = Default::default();
+            }
             self.notify(format!("Субтитры загружены: {}", path.file_name().unwrap_or_default().to_string_lossy()));
         } else {
             self.notify("Не удалось загрузить субтитры");
@@ -915,6 +956,67 @@ impl PlayerApp {
         )
     }
 
+    /// Run after tv_gpu_frame so layer_size belongs to this frame. The
+    /// previous display size can survive a switch while the decoder opens.
+    #[cfg(target_os = "android")]
+    fn update_bars(&mut self, ctx: &egui::Context) {
+        if !self.is_active() || self.resolving.is_some() || !self.shows_picture() {
+            return;
+        }
+        let cpu = self.texture.is_some();
+        let size = if cpu {
+            Some((self.frame_size.0 as u32, self.frame_size.1 as u32))
+        } else {
+            self.android.layer_size
+        };
+        // A texture can appear before libVLC reports size. It can still
+        // be probed normally, but never borrow a cached crop without size.
+        if let Some(size) = size.filter(|s| self.android.episode.bars.size != Some(*s)) {
+            self.android.bars.reset();
+            self.android.probe = None;
+            self.android.bar_search = BarSearch::NotYet;
+            if let Some(rect) = self.android.episode.bars.resize(size) {
+                self.android.bars.set(rect);
+            }
+        }
+        if self.cuts_bars() {
+            if cpu {
+                if self.android.bars.update(&self.sink) {
+                    self.android.episode.bars.confirm(self.android.bars.content());
+                }
+            } else if self.android.gpu.is_some() && self.android.bar_search == BarSearch::NotYet && self.player.is_playing() {
+                self.start_bar_probe(ctx);
+                if self.android.bar_search == BarSearch::Failed {
+                    self.discard_preview();
+                }
+            }
+        }
+        let preview = self.android.episode.bars.preview;
+        if let Some(early) = self.android.probe.as_ref().and_then(|p| p.so_far()) {
+            if early != self.android.bars.content() {
+                self.android.bars.set(early);
+            }
+        }
+        if let Some(found) = self.android.probe.as_mut().and_then(|p| p.poll(preview)) {
+            self.android.probe = None;
+            if let Some(content) = found {
+                self.android.bars.set(content);
+                self.android.episode.bars.confirm(content);
+                self.android.bar_search = BarSearch::Done;
+            } else {
+                self.discard_preview();
+                self.android.bar_search = BarSearch::Failed;
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn discard_preview(&mut self) {
+        if self.android.episode.bars.preview.take().is_some() {
+            self.android.bars.reset();
+        }
+    }
+
     /// Looks for black bars drawn into the current video, whose pixels the
     /// video layer and the GPU path keep from the app, from where it is now.
     #[cfg(target_os = "android")]
@@ -1031,6 +1133,12 @@ impl PlayerApp {
         self.poll_resolving();
         self.poll_chat();
         if self.events.playing.swap(false, Ordering::SeqCst) {
+            #[cfg(target_os = "android")]
+            {
+                let now = Instant::now();
+                self.android.episode.audio.playing(now);
+                self.android.episode.subtitles.playing(now);
+            }
             // The audio output exists only once playback started.
             self.player.set_volume(self.volume);
             self.player.set_mute(self.muted);
@@ -1064,12 +1172,7 @@ impl PlayerApp {
         if self.events.end_reached.swap(false, Ordering::SeqCst) {
             #[cfg(target_os = "android")]
             log::info!("libVLC: end reached");
-            // Watched to the end: next time start from the beginning.
-            if let Some(item) = self.playlist.current.and_then(|i| self.playlist.items.get(i)) {
-                self.store.finish(&item.location);
-            }
-            self.ended = true;
-            self.next(true);
+            self.finish_episode();
         }
         if self.last_save.elapsed() >= SAVE_EVERY {
             self.last_save = Instant::now();
@@ -1110,35 +1213,21 @@ impl PlayerApp {
         #[cfg(target_os = "android")]
         {
             let playing = self.player.is_playing();
+            if playing && !self.is_live() && self.resolving.is_none() {
+                let now = Instant::now();
+                let player = &self.player;
+                self.android.episode.audio.poll(now, || player.episode_tracks(false), |id| {
+                    (id >= 0 && player.audio_track() == id) || player.set_audio_track(id)
+                });
+                self.android.episode.subtitles.poll(now, || player.episode_tracks(true), |id| {
+                    (id >= 0 && player.subtitle_track() == id) || player.set_subtitle_track(id)
+                });
+            }
             if playing != self.android.keep_screen_on {
                 self.android.keep_screen_on = playing;
                 platform::set_keep_screen_on(playing);
             }
             self.android.guard.tick(playing && self.shows_picture());
-            if self.cuts_bars() {
-                if self.texture.is_some() {
-                    // The CPU path has every picture to look at.
-                    self.android.bars.update(&self.sink);
-                } else if self.android.gpu.is_some() && self.android.bar_search == BarSearch::NotYet && playing && self.shows_picture() {
-                    self.start_bar_probe(ctx);
-                }
-            }
-            // Two places that agree are cut right away; the rest only refine it.
-            if let Some(early) = self.android.probe.as_ref().and_then(|p| p.so_far()) {
-                if early != self.android.bars.content() {
-                    self.android.bars.set(early);
-                }
-            }
-            if let Some(found) = self.android.probe.as_mut().and_then(|p| p.poll()) {
-                self.android.probe = None;
-                self.android.bar_search = match found {
-                    Some(content) => {
-                        self.android.bars.set(content);
-                        BarSearch::Done
-                    }
-                    None => BarSearch::Failed,
-                };
-            }
             // Going Home with a video playing turns it into a small window,
             // whose button shows pause or play.
             let video = playing && self.shows_picture();
@@ -1568,7 +1657,7 @@ impl PlayerApp {
         for t in tracks {
             let name = if t.id < 0 { "Отключить".to_owned() } else { t.name.clone() };
             if ui.add(egui::Button::selectable(t.id == cur, name)).clicked() {
-                self.player.set_audio_track(t.id);
+                self.choose_audio(t.id);
             }
         }
         ui.separator();
@@ -1589,7 +1678,7 @@ impl PlayerApp {
         }
         for t in &tracks {
             if ui.add(egui::Button::selectable(t.id == cur, track_name(t))).clicked() {
-                self.player.set_subtitle_track(t.id);
+                self.choose_subtitles(t.id);
             }
         }
         ui.separator();
@@ -2609,7 +2698,9 @@ impl eframe::App for PlayerApp {
         }
         #[cfg(target_os = "android")]
         if self.android.pip {
+            self.android.tv.offered = None;
             self.tv_gpu_frame(&ctx, frame);
+            self.update_bars(&ctx);
             egui::CentralPanel::no_frame().show(ui, |ui| self.pip_view(ui));
             return;
         }
@@ -2622,6 +2713,7 @@ impl eframe::App for PlayerApp {
                 }
             }
             self.tv_gpu_frame(&ctx, frame);
+            self.update_bars(&ctx);
             for press in std::mem::take(&mut self.android.tv.presses) {
                 self.tv_press(&ctx, press);
             }

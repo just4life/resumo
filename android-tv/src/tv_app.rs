@@ -183,6 +183,9 @@ pub struct TvState {
     panel_nav: ListNav,
     panel_rows_visible: usize,
     seek: Option<SeekPreview>,
+    /// OK may only consume an offer actually painted for this episode.
+    pub(super) offered: Option<usize>,
+    dismissed: bool,
     /// Back on the libVLC login: cancel it.
     pub cancel_dialog: bool,
     /// The text field that had the focus last frame.
@@ -202,10 +205,20 @@ impl Default for TvState {
             panel_nav: ListNav::default(),
             panel_rows_visible: 8,
             seek: None,
+            offered: None,
+            dismissed: false,
             cancel_dialog: false,
             text_focus: None,
             osk: Default::default(),
         }
+    }
+}
+
+impl TvState {
+    pub(super) fn reset_episode(&mut self) {
+        self.offered = None;
+        self.dismissed = false;
+        self.seek = None;
     }
 }
 
@@ -436,6 +449,21 @@ impl PlayerApp {
             return;
         }
         if !self.bar_visible() {
+            if let Some(next) = self.android.tv.offered.take() {
+                if self.episode_offer() == Some(next) {
+                    match press.nav {
+                        Nav::Ok if !press.repeat && !press.long => {
+                            self.finish_episode();
+                            return;
+                        }
+                        Nav::Back => {
+                            self.android.tv.dismissed = true;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             match press.nav {
                 Nav::Left => self.tv_seek(-1, 10_000, press.repeat),
                 Nav::Right => self.tv_seek(1, 10_000, press.repeat),
@@ -627,11 +655,11 @@ impl PlayerApp {
         match row {
             PanelRow::Header(_) | PanelRow::AudioDelay | PanelRow::SubDelay => {}
             PanelRow::AudioTrack(id, name) => {
-                self.player.set_audio_track(id);
+                self.choose_audio(id);
                 self.notify(format!("Аудио: {name}"));
             }
             PanelRow::SubTrack(id, name) => {
-                self.player.set_subtitle_track(id);
+                self.choose_subtitles(id);
                 self.notify(format!("Субтитры: {name}"));
             }
             PanelRow::SubFile => {
@@ -640,6 +668,8 @@ impl PlayerApp {
             }
             PanelRow::Zoom(z) => self.set_zoom(z),
             PanelRow::Bars => {
+                // A manual recheck always scans all four positions.
+                self.discard_preview();
                 self.search_bars_again();
                 self.notify("Ищу чёрные полосы заново");
             }
@@ -884,14 +914,38 @@ impl PlayerApp {
             let left = self.android.tv.bar_until.saturating_duration_since(Instant::now());
             ctx.request_repaint_after(left + Duration::from_millis(30));
         }
+        self.android.tv.offered = None;
         if alpha > 0.01 {
             self.paint_bar(&p, screen, alpha);
         } else if let Some(s) = &self.android.tv.seek {
             self.paint_seek_osd(&p, screen, s.target);
+        } else if let Some(next) = self.episode_offer() {
+            self.android.tv.offered = Some(next);
+            // Top right keeps the subtitle area clear.
+            let text = p.layout_no_wrap("Следующая серия · OK".into(), FontId::proportional(17.0), Color32::WHITE);
+            let size = text.size() + vec2(58.0, 20.0);
+            let rect = Rect::from_min_size(screen.right_top() + vec2(-size.x - 36.0, 26.0), size);
+            p.rect_filled(rect, 12.0, Color32::from_black_alpha(218));
+            p.rect_stroke(rect, 12.0, Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Inside);
+            let icon = Rect::from_center_size(rect.left_center() + vec2(21.0, 0.0), vec2(19.0, 19.0));
+            theme::paint_icon(&p, icon, Icon::Next, theme::ACCENT_HOVER);
+            p.galley(rect.min + vec2(40.0, 10.0), text, Color32::WHITE);
         }
         if let Some(panel) = self.android.tv.panel {
             self.paint_panel(&p, screen, panel);
         }
+    }
+
+    fn episode_offer(&self) -> Option<usize> {
+        let tv = &self.android.tv;
+        if tv.dismissed || tv.seek.is_some() || tv.panel.is_some() || tv.osk.open || self.android.pip
+            || self.android.browser.is_some() || self.tv_typing() || self.resolving.is_some()
+            || !self.shows_picture() || self.is_live() || self.playlist.current? + 1 >= self.playlist.items.len()
+            || self.bar_visible()
+        {
+            return None;
+        }
+        crate::episode::next_episode(&self.playlist, self.player.time(), self.player.length())
     }
 
     /// Time, seek bar and buttons over the bottom of the video, the title on top.

@@ -5,6 +5,8 @@
 mod app;
 mod chat;
 mod crop;
+#[cfg(test)]
+mod episode;
 mod http;
 #[cfg(test)]
 mod layer;
