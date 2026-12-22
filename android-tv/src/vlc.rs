@@ -208,6 +208,8 @@ struct libvlc_media_track_t {
     profile: c_int,
     level: c_int,
     detail: *mut c_void,
+    bitrate: c_uint,
+    language: *const c_char,
 }
 
 /// `libvlc_video_track_t`, its first fields.
@@ -283,6 +285,8 @@ impl Drop for Instance {
 #[derive(Clone, Debug)]
 pub struct Track {
     pub id: i32,
+    #[cfg(any(target_os = "android", test))]
+    pub language: Option<String>,
     pub name: String,
 }
 
@@ -296,7 +300,12 @@ unsafe fn collect_tracks(list: *mut libvlc_track_description_t) -> Vec<Track> {
         } else {
             CStr::from_ptr(t.psz_name).to_string_lossy().into_owned()
         };
-        out.push(Track { id: t.i_id, name });
+        out.push(Track {
+            id: t.i_id,
+            name,
+            #[cfg(any(target_os = "android", test))]
+            language: None,
+        });
         cur = t.p_next;
     }
     if !list.is_null() {
@@ -388,29 +397,54 @@ impl MediaPlayer {
     }
 
     #[cfg(target_os = "android")]
-    pub fn video_info(&self) -> Option<VideoInfo> {
+    fn visit_tracks(&self, mut visit: impl FnMut(&libvlc_media_track_t)) {
         unsafe {
             let md = libvlc_media_player_get_media(self.raw);
             if md.is_null() {
-                return None;
+                return;
             }
             let mut tracks = std::ptr::null_mut();
             let n = libvlc_media_tracks_get(md, &mut tracks);
-            let mut found = None;
             for i in 0..n as usize {
-                let t = &**tracks.add(i);
-                if t.kind == TRACK_VIDEO && !t.detail.is_null() {
-                    let v = &*(t.detail as *const libvlc_video_track_t);
-                    found = Some(VideoInfo { codec: t.codec.to_le_bytes(), profile: t.profile, width: v.width, height: v.height });
-                    break;
-                }
+                visit(&**tracks.add(i));
             }
             if n > 0 {
                 libvlc_media_tracks_release(tracks, n);
             }
             libvlc_media_release(md);
-            found
         }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn video_info(&self) -> Option<VideoInfo> {
+        let mut found = None;
+        self.visit_tracks(|t| {
+            if found.is_none() && t.kind == TRACK_VIDEO && !t.detail.is_null() {
+                let v = unsafe { &*(t.detail as *const libvlc_video_track_t) };
+                found = Some(VideoInfo { codec: t.codec.to_le_bytes(), profile: t.profile, width: v.width, height: v.height });
+            }
+        });
+        found
+    }
+
+    /// Join selectable ES ids with their metadata only on selection/restore,
+    /// never for each frame of an open panel.
+    #[cfg(target_os = "android")]
+    pub fn episode_tracks(&self, subtitles: bool) -> Vec<Track> {
+        let mut choices = if subtitles { self.subtitle_tracks() } else { self.audio_tracks() };
+        let kind = if subtitles { 2 } else { 0 }; // libvlc_track_text / libvlc_track_audio
+        self.visit_tracks(|t| {
+            if t.kind == kind && t.id >= 0 && !t.language.is_null() {
+                if let Some(track) = choices.iter_mut().find(|c| c.id == t.id) {
+                    // The string belongs to the track list and must be copied before release.
+                    let language = unsafe { CStr::from_ptr(t.language) }.to_string_lossy().trim().to_ascii_lowercase();
+                    if !matches!(language.as_str(), "" | "und" | "unk") {
+                        track.language = Some(language);
+                    }
+                }
+            }
+        });
+        choices
     }
 
     /// # Safety
@@ -566,10 +600,8 @@ impl MediaPlayer {
     pub fn audio_track(&self) -> i32 {
         unsafe { libvlc_audio_get_track(self.raw) }
     }
-    pub fn set_audio_track(&self, id: i32) {
-        unsafe {
-            libvlc_audio_set_track(self.raw, id);
-        }
+    pub fn set_audio_track(&self, id: i32) -> bool {
+        unsafe { libvlc_audio_set_track(self.raw, id) == 0 }
     }
     pub fn set_audio_delay_ms(&self, ms: i64) {
         unsafe {
@@ -583,10 +615,8 @@ impl MediaPlayer {
     pub fn subtitle_track(&self) -> i32 {
         unsafe { libvlc_video_get_spu(self.raw) }
     }
-    pub fn set_subtitle_track(&self, id: i32) {
-        unsafe {
-            libvlc_video_set_spu(self.raw, id);
-        }
+    pub fn set_subtitle_track(&self, id: i32) -> bool {
+        unsafe { libvlc_video_set_spu(self.raw, id) == 0 }
     }
     pub fn set_subtitle_delay_ms(&self, ms: i64) {
         unsafe {

@@ -151,7 +151,7 @@ impl BarProbe {
 
     /// Looks at what came since last time. Once it is done: the part of the
     /// picture without bars, or `None` when too few pictures came to tell.
-    pub fn poll(&mut self) -> Option<Option<Rect>> {
+    pub fn poll(&mut self, preview: Option<Rect>) -> Option<Option<Rect>> {
         if let Some((inner, at, began)) = &self.look {
             let found = inner.sink.with_frame(|f| (f.width > 0).then(|| find_bars(&f.pixels, f.width, f.height)));
             match found {
@@ -164,6 +164,11 @@ impl BarProbe {
             }
             self.length = self.length.or(inner.player.length().filter(|_| inner.player.is_seekable()));
             self.close();
+            // The cached crop is only a hint. Require two independent real
+            // frames before skipping the remaining 4K decodes.
+            if let Some(rect) = preview.filter(|r| crate::episode::confirms_preview(*r, &self.seen)) {
+                return Some(Some(rect));
+            }
         }
         // One player at a time, as a rule: two 4K decoders are a lot for a TV.
         if self.closing.as_ref().is_some_and(|(h, since)| !h.is_finished() && since.elapsed() < CLOSE_WAIT) {
