@@ -1,0 +1,178 @@
+name: Publish Resumo 1.2.9
+on:
+  push:
+    branches: [release/1.2.9]
+    paths: [.github/workflows/publish-1.2.9.yml]
+
+permissions:
+  contents: read
+
+env:
+  TAG: 1.2.9
+  SOURCE: c011cb4615ea4a4de6f7bac31ab7b49c825571e1
+  VLC_WINDOWS_VERSION: 3.0.24
+
+jobs:
+  windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Install Windows build tools
+        timeout-minutes: 6
+        run: |
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 install -y --no-install-recommends gcc-mingw-w64-x86-64-posix nsis zip
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+      - uses: actions/cache@v4
+        with:
+          path: ~/libvlc-windows
+          key: libvlc-windows-${{ env.VLC_WINDOWS_VERSION }}
+      - name: Download libVLC for Windows
+        run: |
+          dir=~/libvlc-windows/$VLC_WINDOWS_VERSION
+          if [ ! -f "$dir/build/x64/libvlc.dll" ]; then
+            mkdir -p "$dir"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/libvlc.nupkg" \
+              "https://api.nuget.org/v3-flatcontainer/videolan.libvlc.windows/$VLC_WINDOWS_VERSION/videolan.libvlc.windows.$VLC_WINDOWS_VERSION.nupkg"
+            unzip -q "$RUNNER_TEMP/libvlc.nupkg" 'build/x64/*' -d "$dir"
+          fi
+          echo "VLC_LIB_DIR=$dir/build/x64" >> "$GITHUB_ENV"
+      - run: VERSION="$TAG" sh installer/build-windows.sh
+        working-directory: windows
+      - name: Verify the portable archive and installer
+        working-directory: windows/dist
+        run: |
+          unzip -tq Resumo-windows-x64.zip
+          unzip -Z1 Resumo-windows-x64.zip > files.txt
+          grep -Fx Resumo/resumo.exe files.txt
+          grep -Fx Resumo/libvlc.dll files.txt
+          grep -Fx Resumo/libvlccore.dll files.txt
+          unzip -p "Resumo-Setup-$TAG.zip" "Resumo-Setup-$TAG.exe" | cmp - "Resumo-Setup-$TAG.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            windows/dist/Resumo-windows-x64.zip
+            windows/dist/Resumo-Setup-*.exe
+            windows/dist/Resumo-Setup-*.zip
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: android
+            dir: android
+            targets: aarch64-linux-android
+            secret: ANDROID_KEYSTORE_BASE64
+          - name: android-tv
+            dir: android-tv
+            targets: aarch64-linux-android,armv7-linux-androideabi
+            secret: ANDROIDTV_KEYSTORE_BASE64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.dir }}/android
+      - name: Verify libVLC 3.7.7
+        run: |
+          file="$RUNNER_TEMP/vlc.aar"
+          for mirror in https://repo.maven.apache.org/maven2 https://repo1.maven.org/maven2 https://maven-central.storage-download.googleapis.com/maven2; do
+            if curl -fsSL --retry 2 --max-time 120 "$mirror/org/videolan/android/libvlc-all/3.7.7/libvlc-all-3.7.7.aar" -o "$file" &&
+               echo "b48dab96e0e90e34cce3861963500c144a5aadb1b249d501d6a4b104d849e61b  $file" | sha256sum -c -; then
+              echo "VLC_AAR=$file" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          exit 1
+      - name: Require existing signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets[matrix.secret] }}
+        working-directory: ${{ matrix.dir }}/android
+        run: |
+          test -n "$KEYSTORE_BASE64"
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > resumo.keystore
+          test -s resumo.keystore
+      - run: VERSION="$TAG" bash android/build-apk.sh
+        working-directory: ${{ matrix.dir }}
+      - run: rm -f ${{ matrix.dir }}/android/resumo.keystore
+        if: always()
+      - name: Check release identity, ABI and previous certificate
+        working-directory: ${{ matrix.dir }}/dist
+        run: |
+          tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          if [ "${{ matrix.dir }}" = android-tv ]; then
+            apk=Resumo-androidtv.apk
+            package=org.resumo.tv
+            label='Resumo TV'
+            digest=170ed511813a20cf480b7f4644f3fa7099a77c527edc474d83ecb62c4e73614b
+            unzip -Z1 "$apk" | grep -Fx 'lib/armeabi-v7a/libresumo.so'
+          else
+            apk=Resumo-android-arm64.apk
+            package=org.resumo.app
+            label=Resumo
+            digest=c4015ab8777ccd805e2ef5ba350a1c1319eeb5d36b462828df02e13606520810
+          fi
+          unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libresumo.so'
+          "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/meta"
+          grep -F "package: name='$package' versionCode='10209' versionName='$TAG'" "$RUNNER_TEMP/meta"
+          grep -Fx "application-label:'$label'" "$RUNNER_TEMP/meta"
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/certs"
+          test "$(awk '/certificate SHA-256 digest:/ {print $NF}' "$RUNNER_TEMP/certs" | sort -u)" = "$digest"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.dir }}/dist/*.apk
+          if-no-files-found: error
+
+  publish:
+    needs: [windows, android]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish stable 1.2.9 after all checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/vplayer" --jq .object.sha)" = "$SOURCE"
+          test "$(gh api "repos/$GH_REPO/actions/runs/51225097974" --jq .conclusion)" = success
+          files=(dist/Resumo-androidtv.apk dist/Resumo-android-arm64.apk dist/Resumo-Setup-1.2.9.exe dist/Resumo-Setup-1.2.9.zip dist/Resumo-windows-x64.zip)
+          for f in "${files[@]}"; do test -s "$f"; done
+          sha256sum "${files[@]}"
+          cat > notes.md <<'NOTES'
+          Исправили индикатор воспроизведения на Android TV, Android и Windows. В начале видео заливка теперь повторяет скругление шкалы и остаётся внутри её границ. На компьютере исправлена и подсветка при наведении. Управление перемоткой осталось прежним.
+
+          **Какой файл выбрать**
+
+          - Android TV и Google TV (ARM 32 и 64 бита) — `Resumo-androidtv.apk`
+          - Телефоны и планшеты Android (ARM64) — `Resumo-android-arm64.apk`
+          - Windows x64 — установщик `Resumo-Setup-1.2.9.exe` или тот же установщик в ZIP
+          - Windows x64 без установки — `Resumo-windows-x64.zip`
+
+          APK обновляют стабильные версии. Resumo Beta остаётся отдельным приложением.
+          NOTES
+          gh release create "$TAG" --target "$SOURCE" --title "Resumo $TAG" --latest --notes-file notes.md "${files[@]}"
