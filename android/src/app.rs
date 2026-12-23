@@ -1535,18 +1535,17 @@ impl PlayerApp {
         let to_pos = |x: f32| ((x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
         if let Some(p) = resp.hover_pos() {
             let at = to_pos(p.x);
-            painter.rect_filled(Rect::from_min_max(track.min, pos2(p.x, track.max.y)), radius, Color32::from_white_alpha(40));
+            paint_seek_fill(&painter, track, at, Color32::from_white_alpha(40));
             if let Some(len) = length {
                 resp.clone().on_hover_text_at_pointer(format_time((len as f32 * at) as i64));
             } else if let (Some(live), true) = (live, can_seek) {
                 resp.clone().on_hover_text_at_pointer(live_label(&live, Some(at)));
             }
         }
-        let filled = Rect::from_min_max(track.min, pos2(track.min.x + track.width() * pos, track.max.y));
         let at_edge = live.is_some_and(|l| l.is_at_edge()) && self.seek_drag.is_none();
-        painter.rect_filled(filled, radius, if at_edge { LIVE_COLOR } else { theme::ACCENT });
+        let playhead = paint_seek_fill(&painter, track, pos, if at_edge { LIVE_COLOR } else { theme::ACCENT });
         if (hovered && can_seek) || self.seek_drag.is_some() {
-            painter.circle_filled(pos2(filled.max.x, track.center().y), 11.0, Color32::WHITE);
+            painter.circle_filled(pos2(playhead, track.center().y), 11.0, Color32::WHITE);
         }
 
         if can_seek {
@@ -3036,6 +3035,24 @@ fn picture_area(ctx: &egui::Context, rect: Rect) -> Rect {
         r.max.y = full.bottom();
     }
     r
+}
+
+/// Keep the track's round cap even when only a sliver has played. A
+/// narrower rectangle would shrink its corner radius (or become a line).
+/// Return the actual playhead, independent of the width used for painting.
+fn paint_seek_fill(p: &egui::Painter, track: Rect, fraction: f32, color: Color32) -> f32 {
+    if !track.is_positive() || !fraction.is_finite() || fraction <= 0.0 {
+        return track.left();
+    }
+    let end = (track.left() + track.width() * fraction.min(1.0)).min(track.right());
+    let radius = track.height() / 2.0;
+    if end - track.left() < track.height() {
+        let cap = track.with_max_x((track.left() + track.height()).min(track.right()));
+        p.with_clip_rect(p.clip_rect().with_max_x(end)).rect_filled(cap, radius, color);
+    } else {
+        p.rect_filled(track.with_max_x(end), radius, color);
+    }
+    end
 }
 
 pub fn format_time(ms: i64) -> String {
