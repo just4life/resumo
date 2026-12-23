@@ -8,6 +8,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -17,6 +18,31 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Resumo";
 /// How long the far side may stay silent.
 const SILENCE: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 5;
+/// Bound the number of workers when seeking creates overlapping requests.
+const MAX_CONNECTIONS: usize = 16;
+
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct Slot;
+
+impl Slot {
+    fn acquire() -> Option<Self> {
+        let mut n = ACTIVE.load(Ordering::Relaxed);
+        while n < MAX_CONNECTIONS {
+            match ACTIVE.compare_exchange_weak(n, n + 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Some(Self),
+                Err(current) => n = current,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// The port listened on and the word a request must carry: other programs
 /// on this computer are not to fetch through the player.
@@ -42,9 +68,15 @@ fn start() -> Option<(u16, String)> {
     std::thread::Builder::new()
         .name("relay".into())
         .spawn(move || {
-            for client in listener.incoming().flatten() {
+            for mut client in listener.incoming().flatten() {
+                let Some(slot) = Slot::acquire() else {
+                    let _ = client.set_nonblocking(true);
+                    let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                };
                 let expected = expected.clone();
                 let _ = std::thread::Builder::new().name("relay request".into()).spawn(move || {
+                    let _slot = slot;
                     let _ = serve(client, &expected);
                 });
             }
@@ -69,18 +101,31 @@ fn secret() -> String {
 /// Answers one request of libVLC's with what the real address answers.
 fn serve(mut client: TcpStream, word: &str) -> io::Result<()> {
     client.set_read_timeout(Some(SILENCE))?;
+    client.set_write_timeout(Some(SILENCE))?;
     let head = read_head(&mut client)?;
     let mut lines = head.lines();
     let mut request = lines.next().unwrap_or_default().split(' ');
     let (method, target) = (request.next().unwrap_or_default(), request.next().unwrap_or_default());
     let url = target.strip_prefix('/').and_then(|t| t.strip_prefix(word)).and_then(|t| t.strip_prefix("?u=")).map(decode);
-    let (Some(mut url), true) = (url, matches!(method, "GET" | "HEAD")) else {
+    let (Some(url), true) = (url, matches!(method, "GET" | "HEAD")) else {
         return client.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     };
-    let range = lines.find_map(|l| l.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("range")).map(|(_, v)| v.trim().to_owned()));
+    let range = lines.find_map(|l| l.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("range")).map(|(_, v)| v.trim()));
 
+    relay(&mut client, method, url, range, ask)
+}
+
+type Answer = Result<(Box<dyn http::Stream>, String), String>;
+
+fn relay(
+    client: &mut impl Write,
+    method: &str,
+    mut url: String,
+    range: Option<&str>,
+    mut fetch: impl FnMut(&str, &str, Option<&str>) -> Answer,
+) -> io::Result<()> {
     for _ in 0..=MAX_REDIRECTS {
-        let (mut far, answer) = match ask(method, &url, range.as_deref()) {
+        let (mut far, answer) = match fetch(method, &url, range) {
             Ok(answer) => answer,
             Err(e) => {
                 let text = format!("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\nX-Reason: {}\r\n\r\n", e.replace(['\r', '\n'], " "));
@@ -89,19 +134,26 @@ fn serve(mut client: TcpStream, word: &str) -> io::Result<()> {
         };
         // A move to another address is followed here: libVLC would follow
         // it past the proxy.
-        if let Some(next) = moved(&answer) {
-            url = next;
-            continue;
+        match moved(&answer, &url) {
+            Ok(Some(next)) => {
+                url = next;
+                continue;
+            }
+            Ok(None) => {}
+            Err(()) => return client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
         }
         client.write_all(answer.as_bytes())?;
-        return pour(&mut *far, &mut client);
+        if method == "HEAD" {
+            return Ok(());
+        }
+        return pour(&mut *far, client);
     }
     client.write_all(b"HTTP/1.1 508 Loop Detected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 }
 
 /// Sends the request to the real address; gives the connection, to read the
 /// body from, and the answer's head.
-fn ask(method: &str, url: &str, range: Option<&str>) -> Result<(Box<dyn http::Stream>, String), String> {
+fn ask(method: &str, url: &str, range: Option<&str>) -> Answer {
     let rest = url.strip_prefix("https://").ok_or("не HTTPS-адрес")?;
     let (authority, path) = match rest.find(['/', '?']) {
         Some(at) => (&rest[..at], &rest[at..]),
@@ -120,15 +172,23 @@ fn ask(method: &str, url: &str, range: Option<&str>) -> Result<(Box<dyn http::St
     Ok((far, head))
 }
 
-/// Where a redirecting answer points.
-fn moved(head: &str) -> Option<String> {
+/// Resolve relative references against the last hop. Never send a rejected
+/// redirect back to libVLC, which could follow it outside the relay.
+fn moved(head: &str, current: &str) -> Result<Option<String>, ()> {
     let mut lines = head.lines();
-    let status = lines.next()?.split(' ').nth(1)?;
-    if !matches!(status, "301" | "302" | "303" | "307" | "308") {
-        return None;
+    let status = lines.next().and_then(|line| line.split_whitespace().nth(1));
+    if !matches!(status, Some("301" | "302" | "303" | "307" | "308")) {
+        return Ok(None);
     }
-    let location = lines.find_map(|l| l.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("location")).map(|(_, v)| v.trim()))?;
-    location.starts_with("https://").then(|| location.to_owned())
+    let location = lines.filter_map(|l| l.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+        .map(|(_, value)| value.trim()).filter(|v| !v.is_empty()).ok_or(())?;
+    let mut next = url::Url::parse(current).and_then(|base| base.join(location)).map_err(|_| ())?;
+    if next.scheme() != "https" || !next.username().is_empty() || next.password().is_some() {
+        return Err(());
+    }
+    next.set_fragment(None);
+    Ok(Some(next.into()))
 }
 
 /// Reads up to the empty line that ends a request's or an answer's head,
@@ -146,7 +206,7 @@ fn read_head(from: &mut (impl Read + ?Sized)) -> io::Result<String> {
 }
 
 /// Copies the body until either side has had enough.
-fn pour(from: &mut (impl Read + ?Sized), to: &mut TcpStream) -> io::Result<()> {
+fn pour(from: &mut (impl Read + ?Sized), to: &mut impl Write) -> io::Result<()> {
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
         match from.read(&mut buffer) {
@@ -205,10 +265,71 @@ mod tests {
     }
 
     #[test]
-    fn a_move_is_seen() {
-        assert_eq!(moved("HTTP/1.1 302 Found\r\nlocation: https://b.example/x\r\n\r\n").as_deref(), Some("https://b.example/x"));
-        assert_eq!(moved("HTTP/1.1 206 Partial Content\r\nLocation: https://b.example/x\r\n\r\n"), None);
-        assert_eq!(moved("HTTP/1.1 302 Found\r\nLocation: /relative\r\n\r\n"), None);
+    fn redirects_resolve_against_the_current_url() {
+        let base = "https://a.example:8443/media/old?x=1";
+        let resolve = |loc: &str| moved(&format!("HTTP/1.1 302 Found\r\nlocation: {loc}\r\n\r\n"), base);
+        for (location, expected) in [
+            ("https://b.example/x", "https://b.example/x"),
+            ("/relative", "https://a.example:8443/relative"),
+            ("//cdn.example/v.mp4", "https://cdn.example/v.mp4"),
+            ("../movie#t=1", "https://a.example:8443/movie"),
+            ("?sig=A%2Fb", "https://a.example:8443/media/old?sig=A%2Fb"),
+        ] {
+            assert_eq!(resolve(location).unwrap().as_deref(), Some(expected));
+        }
+        assert_eq!(moved("HTTP/1.1 206 Partial Content\r\nLocation: /x\r\n\r\n", base), Ok(None));
+        assert!(resolve("http://plain.example/x").is_err());
+        assert!(resolve("https://user@a.example/").is_err());
+        assert!(resolve("").is_err());
+    }
+
+    #[test]
+    fn head_stops_at_headers_and_get_keeps_ranges_across_redirects() {
+        let head = "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\n\r\n";
+        for method in ["HEAD", "GET"] {
+            let mut out = Vec::new();
+            let mut hops = 0;
+            relay(&mut out, method, "https://a.example/old".into(), Some("bytes=1-3"), |m, url, range| {
+                assert_eq!(m, method);
+                assert_eq!(range, Some("bytes=1-3"));
+                hops += 1;
+                let answer = match hops {
+                    1 => "HTTP/1.1 307 Temporary Redirect\r\nLocation: /new\r\n\r\n",
+                    2 => {
+                        assert_eq!(url, "https://a.example/new");
+                        head
+                    }
+                    _ => panic!("unexpected redirect"),
+                };
+                Ok((Box::new(io::Cursor::new(b"abc".to_vec())), answer.into()))
+            }).unwrap();
+            assert_eq!(hops, 2);
+            let body = if method == "HEAD" { "" } else { "abc" };
+            assert_eq!(out, format!("{head}{body}").as_bytes());
+        }
+    }
+
+    #[test]
+    fn redirects_are_bounded_and_do_not_escape_the_relay() {
+        for (location, status) in [("/loop", "508"), ("http://other.example/", "502")] {
+            let mut out = Vec::new();
+            let mut requests = 0;
+            relay(&mut out, "GET", "https://a.example/loop".into(), None, |_, _, _| {
+                requests += 1;
+                assert!(requests <= MAX_REDIRECTS + 1);
+                Ok((Box::new(io::empty()), format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\n\r\n")))
+            }).unwrap();
+            assert!(out.starts_with(format!("HTTP/1.1 {status} ").as_bytes()));
+            assert_eq!(requests, if status == "508" { MAX_REDIRECTS + 1 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn connection_limit_releases_slots() {
+        let mut slots: Vec<_> = (0..MAX_CONNECTIONS).map(|_| Slot::acquire().unwrap()).collect();
+        assert!(Slot::acquire().is_none());
+        slots.pop();
+        assert!(Slot::acquire().is_some());
     }
 
     #[test]

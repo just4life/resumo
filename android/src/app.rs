@@ -1169,7 +1169,13 @@ impl PlayerApp {
                 // A press is read (and dropped) even out of the small window,
                 // so a late one can't pause the video the next time.
                 let pressed = platform::pip_button_pressed();
-                self.android.pip = platform::in_pip();
+                let pip = platform::in_pip();
+                if self.android.pip != pip {
+                    self.android.pip = pip;
+                    if let Some(gpu) = &mut self.android.gpu {
+                        gpu.invalidate_placement();
+                    }
+                }
                 if self.android.pip && pressed {
                     self.toggle_pause();
                 }
@@ -2347,7 +2353,12 @@ impl PlayerApp {
             // The chosen zoom can make the picture larger than the area: clip it.
             #[cfg(target_os = "android")]
             {
-                let uv = self.eased_picture_uv(ctx);
+                let uv = if self.android.layer_picture {
+                    // Apply the crop once instead of resizing the SurfaceView every frame.
+                    self.picture_uv()
+                } else {
+                    self.eased_picture_uv(ctx)
+                };
                 let aspect = (uv.width() * w) / (uv.height() * h);
                 let target = self.android.view.zoom.place(picture_area, aspect);
                 match self.picture_texture().filter(|_| !self.android.layer_picture) {
