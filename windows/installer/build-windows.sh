@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds dist/Resumo-Beta-windows-x64.zip and dist/Resumo-Beta-Setup-<version>.exe (also zipped)
-# from Linux. Needs: rustup target x86_64-pc-windows-gnu, mingw-w64, nsis, zip,
+# from Linux. Needs: rustup target x86_64-pc-windows-gnu, mingw-w64, lld, nsis, zip,
 # and VLC_LIB_DIR pointing at the x64 folder of the VideoLAN.LibVLC.Windows
 # NuGet package (libvlc.dll, libvlccore.dll, libvlc.lib, plugins/).
 # VERSION overrides the version from Cargo.toml (the release workflow passes
@@ -14,12 +14,27 @@ VERSION=${VERSION#v}
 VI_VERSION=$(echo "$VERSION" | sed 's/[^0-9.].*//' | awk -F. '{for (i = 1; i <= 4; i++) printf "%s%d", (i > 1 ? "." : ""), $i}')
 TARGET_DIR=${CARGO_TARGET_DIR:-target}
 
-cargo build --release --target x86_64-pc-windows-gnu
-
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
+# Older MinGW ld.bfd emits PE base relocations for section-relative TLS
+# offsets. ASLR then breaks Rust thread initialization before main(). Keep
+# GCC's CRT and library search paths but use LLVM's MinGW linker for the EXE.
+LLD=$(command -v ld.lld) || { echo "Install lld to build Resumo for Windows" >&2; exit 1; }
+ln -s "$LLD" "$STAGE/ld.lld"
+ln -s "$LLD" "$STAGE/x86_64-w64-mingw32-ld.lld"
+cargo rustc --locked --release --target x86_64-pc-windows-gnu --bin resumo -- \
+    -C link-arg="-B$STAGE/" -C link-arg=-fuse-ld=lld
+EXE="$TARGET_DIR/x86_64-pc-windows-gnu/release/resumo.exe"
+x86_64-w64-mingw32-objdump -p "$EXE" > "$STAGE/pe.txt"
+# This x64 image needs DIR64 relocations only, with ASLR left enabled.
+grep -q DYNAMIC_BASE "$STAGE/pe.txt"
+grep -q DIR64 "$STAGE/pe.txt"
+if grep -q HIGHLOW "$STAGE/pe.txt"; then
+    echo "Unexpected 32-bit base relocation in the x64 player" >&2
+    exit 1
+fi
 mkdir "$STAGE/Resumo-Beta"
-cp "$TARGET_DIR/x86_64-pc-windows-gnu/release/resumo.exe" "$STAGE/Resumo-Beta/resumo-beta.exe"
+cp "$EXE" "$STAGE/Resumo-Beta/resumo-beta.exe"
 cp "$VLC_LIB_DIR/libvlc.dll" "$VLC_LIB_DIR/libvlccore.dll" "$STAGE/Resumo-Beta/"
 cp -r "$VLC_LIB_DIR/plugins" "$STAGE/Resumo-Beta/"
 

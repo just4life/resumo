@@ -27,7 +27,7 @@ on:
   # Build an installable beta for testing. A push never publishes a release.
   push:
     branches: [beta]
-    paths: ['.github/beta/1.2.10-beta.1.md']
+    paths: ['.github/beta/1.2.10-beta.2.md']
   release:
     types: [published]
   workflow_dispatch:
@@ -45,7 +45,7 @@ env:
   # libVLC version from build-apk.sh.
   VLC_WINDOWS_VERSION: 3.0.24
   # The release being built, empty when there is none.
-  TAG: ${{ github.event_name == 'push' && '1.2.10-beta.1' || github.event.release.tag_name || inputs.tag }}
+  TAG: ${{ github.event_name == 'push' && '1.2.10-beta.2' || github.event.release.tag_name || inputs.tag }}
 
 jobs:
   windows:
@@ -56,7 +56,7 @@ jobs:
         timeout-minutes: 5
         run: |
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 update
-          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 install -y --no-install-recommends gcc-mingw-w64-x86-64-posix nsis zip
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 install -y --no-install-recommends gcc-mingw-w64-x86-64-posix lld nsis zip
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
@@ -98,7 +98,26 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+  windows-start:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-portable
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-setup
+      - uses: ./.github/actions/windows-start
+
   android:
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -151,7 +170,7 @@ jobs:
 
   publish:
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
-    needs: [windows, android]
+    needs: [windows, windows-start, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

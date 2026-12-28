@@ -18,6 +18,7 @@ mod proxy;
 mod relay;
 mod sites;
 mod snapshot;
+mod startup;
 mod store;
 mod taskbar;
 mod theme;
@@ -31,6 +32,17 @@ use std::path::PathBuf;
 pub const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    startup::init();
+    let result = run();
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        startup::report(&format!("Не удалось запустить плеер. {error}"));
+    }
+    result
+}
+
+fn run() -> eframe::Result {
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
     let options = eframe::NativeOptions {
@@ -45,6 +57,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
+    startup::stage("Creating window and graphics context");
     eframe::run_native(
         "Resumo Beta",
         options,

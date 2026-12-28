@@ -250,6 +250,7 @@ pub struct PlayerApp {
 
 impl PlayerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Result<Self, String> {
+        crate::startup::stage("Loading interface and preferences");
         theme::apply(&cc.egui_ctx);
         let store = Store::load();
         let icon = eframe::icon_data::from_png_bytes(crate::ICON_PNG).ok().map(|i| {
@@ -258,9 +259,11 @@ impl PlayerApp {
             cc.egui_ctx.load_texture("app_icon", img, opts)
         });
 
+        crate::startup::stage("Initializing HDR shaders");
         let hdr_gl = cc.gl.as_ref().and_then(|gl| hdr_gl::Renderer::new(gl)).map(|r| Arc::new(Mutex::new(r)));
 
         // libVLC does not look at the system's proxy itself.
+        crate::startup::stage("Loading proxy settings");
         crate::proxy::configure(store.proxy.as_deref());
         let proxy = crate::proxy::for_url("https://www.youtube.com/").map(|p| format!("--http-proxy={}", p.url()));
         // RESUMO_VLC_LOG=<file> has libVLC write down what it does, to find
@@ -270,6 +273,7 @@ impl PlayerApp {
         // proxies does not always manage.
         let mut args = vec!["--no-video-title-show", "--ipv4-timeout=20000", if log.is_some() { "--verbose=2" } else { "--quiet" }];
         args.extend(proxy.as_deref());
+        crate::startup::stage("Initializing libVLC");
         let instance = Instance::new(&args)?;
         if let Some(file) = &log {
             let route = match &proxy {
@@ -278,6 +282,7 @@ impl PlayerApp {
             };
             let _ = instance.log_to(file, &route);
         }
+        crate::startup::stage("Creating media player");
         let player = MediaPlayer::new(&instance)?;
 
         let ctx = cc.egui_ctx.clone();
@@ -367,7 +372,9 @@ impl PlayerApp {
             chat_log: chat::Log::default(),
             chat_in_panel: false,
         };
+        crate::startup::stage("Configuring subtitles");
         app.player.set_subtitle_scale(app.subtitle_scale);
+        crate::startup::stage("Opening startup items");
         app.add_paths(files, true);
         Ok(app)
     }
@@ -2626,6 +2633,15 @@ impl eframe::App for PlayerApp {
         }
         self.url_window(&ctx);
         self.resize_edges(&ctx);
+        #[cfg(windows)]
+        {
+            static FIRST_UI: std::sync::Once = std::sync::Once::new();
+            FIRST_UI.call_once(|| crate::startup::stage("First UI frame ready"));
+            if self.has_picture() {
+                static FIRST_VIDEO: std::sync::Once = std::sync::Once::new();
+                FIRST_VIDEO.call_once(|| crate::startup::stage("First video frame ready"));
+            }
+        }
     }
 }
 

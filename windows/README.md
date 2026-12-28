@@ -143,7 +143,7 @@ cargo build --release
 **Windows (кросс-сборка из Linux)**
 
 ```sh
-sudo apt install gcc-mingw-w64-x86-64 nsis zip
+sudo apt install gcc-mingw-w64-x86-64 lld nsis zip
 rustup target add x86_64-pc-windows-gnu
 VLC_LIB_DIR=/путь/к/VideoLAN.LibVLC.Windows/build/x64 sh installer/build-windows.sh
 ```

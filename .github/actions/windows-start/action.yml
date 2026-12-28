@@ -6,35 +6,49 @@ runs:
     - uses: msys2/setup-msys2@v2
       with:
         msystem: UCRT64
-        install: mingw-w64-ucrt-x86_64-mesa mingw-w64-ucrt-x86_64-gdb
+        install: mingw-w64-ucrt-x86_64-mesa
     - shell: msys2 {0}
       run: echo "MESA_BIN=$(cygpath -w /ucrt64/bin)" >> "$GITHUB_ENV"
     - shell: pwsh
       run: |
         Expand-Archive Resumo-Beta-windows-x64.zip -DestinationPath "$env:RUNNER_TEMP\portable"
-        $dir = "$env:RUNNER_TEMP\portable\Resumo-Beta"
-        Copy-Item "$env:MESA_BIN\opengl32.dll" $dir
+        $portable = "$env:RUNNER_TEMP\portable\Resumo-Beta"
+        $setup = Get-Item .\Resumo-Beta-Setup-*.exe
+        $install = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
+        if ($install.ExitCode -ne 0) { throw "Installer exited with code $($install.ExitCode)" }
+        $installed = "$env:ProgramFiles\Resumo Beta"
+        if ((Get-FileHash "$portable\resumo-beta.exe").Hash -ne (Get-FileHash "$installed\resumo-beta.exe").Hash) { throw 'Installed binary mismatch' }
+        # Hosted Windows has no GPU. Mesa is used only in this test.
         $env:PATH = "$env:MESA_BIN;$env:PATH"
         $env:GALLIUM_DRIVER = 'llvmpipe'
         $env:RUST_BACKTRACE = '1'
-        $p = Start-Process "$dir\resumo-beta.exe" -PassThru -RedirectStandardError "$env:RUNNER_TEMP\player.err"
-        try {
-          for ($i = 0; $i -lt 60; $i++) {
-            Start-Sleep -Milliseconds 500
-            $p.Refresh()
-            if ($p.HasExited) { throw "Player exited with code $($p.ExitCode)" }
-            if ($p.MainWindowTitle -eq 'Resumo Beta' -and $p.Responding) { break }
-          }
-          Start-Sleep -Seconds 3
-          $p.Refresh()
-          Write-Host "Title: $($p.MainWindowTitle) Responding: $($p.Responding)"
-          if ($p.HasExited -or !$p.Responding -or $p.MainWindowTitle -ne 'Resumo Beta') { throw 'No responsive player window' }
-          if (!$p.CloseMainWindow() -or !$p.WaitForExit(10000) -or $p.ExitCode -ne 0) { throw 'Unclean shutdown' }
-        } finally {
-          if (!$p.HasExited) { $p.Kill() }
-          Get-Content "$env:RUNNER_TEMP\player.err" -Tail 40 -ErrorAction SilentlyContinue
-          Get-Content "$env:APPDATA\Resumo Beta\startup.log" -Tail 24 -ErrorAction SilentlyContinue
-          if ($p.ExitCode -eq -1073741819) {
-            & "$env:MESA_BIN\gdb.exe" -nx -batch -ex 'set print thread-events off' -ex 'run' -ex 'bt 25' -ex 'info registers rip' -ex 'x/5i $pc' --args "$dir\resumo-beta.exe"
+        $log = "$env:APPDATA\Resumo Beta\startup.log"
+        # Generate 30 seconds of local YUV video, with no network or codec tools.
+        python -c "from pathlib import Path; Path('sample.y4m').write_bytes(b'YUV4MPEG2 W160 H90 F10:1 Ip A1:1 C420jpeg\n'+b''.join(b'FRAME\n'+bytes([40+i%180])*14400+b'\x80'*7200 for i in range(300)))"
+        foreach ($dir in @($portable, $installed)) {
+          Copy-Item "$env:MESA_BIN\opengl32.dll" $dir
+          foreach ($video in @($false, $true)) {
+            Write-Host "Launching $dir, with video = $video"
+            $extra = @{}
+            if ($video) { $extra.ArgumentList = 'sample.y4m' }
+            $p = Start-Process "$dir\resumo-beta.exe" @extra -PassThru -RedirectStandardError "$env:RUNNER_TEMP\player.err"
+            try {
+              $target = if ($video) { 'First video frame ready' } else { 'First UI frame ready' }
+              for ($i = 0; $i -lt 60; $i++) {
+                Start-Sleep -Milliseconds 500
+                $p.Refresh()
+                if ($p.HasExited) { throw "Player exited with code $($p.ExitCode)" }
+                if ($p.MainWindowHandle -and $p.Responding -and (Test-Path $log) -and (Select-String -Quiet -SimpleMatch $target $log)) { break }
+              }
+              Start-Sleep -Seconds 3
+              $p.Refresh()
+              Write-Host "Title: $($p.MainWindowTitle) Responding: $($p.Responding)"
+              if ($i -eq 60 -or $p.HasExited -or !$p.Responding -or $p.MainWindowTitle -notlike '*Resumo Beta') { throw 'No responsive player window' }
+              if (!$p.CloseMainWindow() -or !$p.WaitForExit(10000) -or $p.ExitCode -ne 0) { throw 'Unclean shutdown' }
+            } finally {
+              if (!$p.HasExited) { $p.Kill() }
+              Get-Content "$env:RUNNER_TEMP\player.err" -Tail 40 -ErrorAction SilentlyContinue
+              Get-Content $log -Tail 24 -ErrorAction SilentlyContinue
+            }
           }
         }
