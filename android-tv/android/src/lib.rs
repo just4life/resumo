@@ -27,6 +27,8 @@ mod layer;
 mod platform;
 mod readahead;
 mod barprobe;
+#[path = "../../src/bar_samples.rs"]
+mod bar_samples;
 mod surface;
 #[path = "../../src/osk.rs"]
 mod osk;

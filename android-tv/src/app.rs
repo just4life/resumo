@@ -166,6 +166,7 @@ pub(crate) enum BarSearch {
 /// Touch-screen and file-browser state that only the Android build has.
 #[cfg(target_os = "android")]
 struct AndroidState {
+    reader: Option<Arc<crate::readahead::Control>>,
     browser: Option<Browser>,
     /// The browser a video was started from, to go back to with "Назад".
     browser_behind: Option<Browser>,
@@ -367,6 +368,7 @@ impl PlayerApp {
             window_title: String::new(),
             #[cfg(target_os = "android")]
             android: AndroidState {
+                reader: None,
                 browser: None,
                 browser_behind: None,
                 last_dir: None,
@@ -433,6 +435,8 @@ impl PlayerApp {
         // the stream is first, without holding up the screen meanwhile.
         if let Some(site) = Site::of(&location) {
             self.remember_position();
+            #[cfg(target_os = "android")]
+            if let Some(control) = self.android.reader.take() { control.stop(); }
             self.player.stop();
             self.events.reset();
             self.sink.clear();
@@ -465,6 +469,8 @@ impl PlayerApp {
             let since = Instant::now();
             if lan::waiting_for_address(&location, since) {
                 self.remember_position();
+                #[cfg(target_os = "android")]
+                if let Some(control) = self.android.reader.take() { control.stop(); }
                 self.player.stop();
                 self.events.reset();
                 self.sink.clear();
@@ -570,6 +576,8 @@ impl PlayerApp {
         let title = item.title.clone();
         self.remember_position();
         self.ended = false;
+        #[cfg(target_os = "android")]
+        if let Some(control) = self.android.reader.take() { control.stop(); }
         self.player.stop();
         self.events.reset();
         self.sink.clear();
@@ -595,7 +603,9 @@ impl PlayerApp {
         let set = if local {
             let path = PathBuf::from(&location);
             let subtitles = crate::readahead::subtitles_beside(&path);
-            self.player.set_media_stream(crate::readahead::open(path), &options, &subtitles)
+            let control = Arc::new(crate::readahead::Control::default());
+            self.android.reader = Some(control.clone());
+            self.player.set_media_stream(crate::readahead::open(path, control), &options, &subtitles)
         } else {
             // A shared folder's server by its address (see `lan::by_address`).
             self.player.set_media(&lan::by_address(&source), &options)
@@ -685,6 +695,8 @@ impl PlayerApp {
     fn stop(&mut self) {
         self.remember_position();
         self.store.save();
+        #[cfg(target_os = "android")]
+        if let Some(control) = self.android.reader.take() { control.stop(); }
         self.player.stop();
         self.events.reset();
         self.sink.clear();
@@ -1279,6 +1291,11 @@ impl PlayerApp {
             if playing != self.android.keep_screen_on {
                 self.android.keep_screen_on = playing;
                 platform::set_keep_screen_on(playing);
+            }
+            if let Some(control) = &self.android.reader {
+                if let Some(len) = self.playlist.current.and_then(|i| self.playlist.items.get(i)).and_then(|item| item.duration).or_else(|| self.player.length()) {
+                    control.set_length(len);
+                }
             }
             self.android.guard.tick(playing && self.shows_picture());
             // Going Home with a video playing turns it into a small window,
@@ -2109,6 +2126,8 @@ impl PlayerApp {
                 self.playlist.remove(i);
                 self.selected = None;
                 if was_current {
+                    #[cfg(target_os = "android")]
+                    if let Some(control) = self.android.reader.take() { control.stop(); }
                     self.player.stop();
                     self.events.reset();
                     self.sink.clear();
@@ -2951,5 +2970,6 @@ mod tests {
 impl Drop for PlayerApp {
     fn drop(&mut self) {
         self.android.guard.shutdown();
+        if let Some(control) = self.android.reader.take() { control.stop(); }
     }
 }

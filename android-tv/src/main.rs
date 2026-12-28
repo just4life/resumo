@@ -3,6 +3,14 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+#[cfg(test)]
+mod bar_samples;
+#[cfg(test)]
+#[path = "../android/src/buffer.rs"]
+mod buffer;
+#[cfg(test)]
+#[allow(dead_code)]
+mod zoom;
 mod chat;
 mod crop;
 #[cfg(test)]

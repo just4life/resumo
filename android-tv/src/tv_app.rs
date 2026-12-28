@@ -180,6 +180,7 @@ pub struct TvState {
     bar_focus: BarFocus,
     bar_until: Instant,
     panel: Option<Panel>,
+    cached_rows: Option<(Panel, usize, Instant, std::sync::Arc<Vec<PanelRow>>)> ,
     panel_nav: ListNav,
     panel_rows_visible: usize,
     seek: Option<SeekPreview>,
@@ -202,6 +203,7 @@ impl Default for TvState {
             bar_focus: BarFocus::Button(0),
             bar_until: Instant::now(),
             panel: None,
+            cached_rows: None,
             panel_nav: ListNav::default(),
             panel_rows_visible: 8,
             seek: None,
@@ -216,6 +218,7 @@ impl Default for TvState {
 
 impl TvState {
     pub(super) fn reset_episode(&mut self) {
+        self.cached_rows = None;
         self.offered = None;
         self.dismissed = false;
         self.seek = None;
@@ -529,6 +532,7 @@ impl PlayerApp {
 
     fn open_panel(&mut self, panel: Panel) {
         self.commit_seek();
+        self.android.tv.cached_rows = None;
         let rows = self.panel_rows(panel);
         // Start on what is chosen now (the current track, the speed...).
         let chosen = rows.iter().position(|r| self.row_is_current(r));
@@ -583,7 +587,13 @@ impl PlayerApp {
         }
     }
 
-    fn panel_rows(&self, panel: Panel) -> Vec<PanelRow> {
+    fn panel_rows(&mut self, panel: Panel) -> std::sync::Arc<Vec<PanelRow>> {
+        let n = self.playlist.items.len();
+        if let Some((kind, count, when, rows)) = &self.android.tv.cached_rows {
+            if panel == *kind && n == *count && (panel == Panel::Playlist || when.elapsed() < Duration::from_millis(500)) {
+                return rows.clone();
+            }
+        }
         let mut rows = Vec::new();
         match panel {
             Panel::Audio => {
@@ -636,6 +646,10 @@ impl PlayerApp {
                 rows.push(PanelRow::Save);
                 rows.push(PanelRow::Clear);
             }
+        }
+        let rows = std::sync::Arc::new(rows);
+        if matches!(panel, Panel::Audio | Panel::Subtitles | Panel::Playlist) {
+            self.android.tv.cached_rows = Some((panel, n, Instant::now(), rows.clone()));
         }
         rows
     }

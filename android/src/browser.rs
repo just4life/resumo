@@ -44,6 +44,7 @@ pub struct Browser {
     pub purpose: Purpose,
     dir: PathBuf,
     entries: Vec<Entry>,
+    scan: Option<std::sync::mpsc::Receiver<Result<Vec<Entry>, String>>>,
     /// Picking several files (after "Выделить" or a long press); otherwise a
     /// tap on a file opens it straight away.
     selecting: bool,
@@ -147,7 +148,7 @@ impl NetView {
             ListState::Loading => {}
             ListState::Done(items) => {
                 let mut items: Vec<NetItem> = items.into_iter().filter(lan::is_openable).collect();
-                items.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| natural_key(&a.name).cmp(&natural_key(&b.name))));
+                items.sort_by_cached_key(|e| (!e.is_dir, natural_key(&e.name)));
                 self.items = items;
                 self.state = NetState::Ready;
                 self.loaded_at.get_or_insert_with(Instant::now);
@@ -171,6 +172,7 @@ impl Browser {
             purpose,
             dir: PathBuf::new(),
             entries: Vec::new(),
+            scan: None,
             selecting: false,
             selected: BTreeSet::new(),
             file_name: "playlist.m3u".to_owned(),
@@ -205,14 +207,14 @@ impl Browser {
         self.enter(d);
     }
 
-    fn enter(&mut self, dir: PathBuf) {
-        let wanted: &[&str] = match self.purpose {
+    fn scan_folder(dir: PathBuf, purpose: Purpose) -> Result<Vec<Entry>, String> {
+        let wanted: &[&str] = match purpose {
             Purpose::Open { .. } => &[],
             Purpose::Folder => &[],
             Purpose::Subtitle => playlist::SUBTITLE_EXTENSIONS,
             Purpose::SaveM3u => playlist::PLAYLIST_EXTENSIONS,
         };
-        let show_file = |p: &Path| match self.purpose {
+        let show_file = |p: &Path| match purpose {
             Purpose::Open { .. } => {
                 has_extension(p, playlist::MEDIA_EXTENSIONS) || has_extension(p, playlist::PLAYLIST_EXTENSIONS)
             }
@@ -229,23 +231,55 @@ impl Browser {
                         if name.starts_with('.') {
                             return None;
                         }
-                        let is_dir = path.is_dir();
+                        let is_dir = match e.file_type() {
+                            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                            _ => path.is_dir(),
+                        };
                         (is_dir || show_file(&path)).then_some(Entry { path, name, is_dir })
                     })
                     .collect();
-                entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| natural_key(&a.name).cmp(&natural_key(&b.name))));
-                self.entries = entries;
-                self.error = None;
+                entries.sort_by_cached_key(|e| (!e.is_dir, natural_key(&e.name)));
+                Ok(entries)
             }
             Err(e) => {
-                self.entries.clear();
-                self.error = Some(if e.kind() == std::io::ErrorKind::PermissionDenied {
+                Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
                     "Нет доступа к этой папке".to_owned()
                 } else {
                     format!("Не удалось открыть папку: {e}")
-                });
+                })
             }
         }
+    }
+
+    fn poll_scan(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.scan else { return };
+        let result = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(30));
+                return;
+            }
+            Err(_) => Err("Не удалось прочитать папку".into()),
+            Ok(result) => result,
+        };
+        self.scan = None;
+        self.error = None;
+        match result {
+            Ok(list) => self.entries = list,
+            Err(message) => self.error = Some(message),
+        }
+    }
+
+    fn enter(&mut self, dir: PathBuf) {
+        self.entries.clear();
+        self.error = Some("Загрузка…".into());
+        // Replacing the receiver discards late results from a previous folder.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let folder = dir.clone();
+        let purpose = self.purpose;
+        self.scan = Some(rx);
+        let _ = std::thread::Builder::new().name("folder".into()).spawn(move || {
+            let _ = tx.send(Self::scan_folder(folder, purpose));
+        });
         self.dir = dir;
         self.selected.clear();
         self.selecting = false;
@@ -291,6 +325,7 @@ impl Browser {
     /// Draws the browser over `rect`. `Some(None)` means "closed without a
     /// choice", `Some(Some(_))` is the choice, `None` keeps it open.
     pub fn show(&mut self, ui: &mut Ui, rect: Rect, has_access: bool, ask_access: &mut bool) -> Option<Option<Outcome>> {
+        self.poll_scan(ui.ctx());
         let mut result = None;
         ui.painter().rect_filled(rect, 0.0, theme::BG);
         // Swallow touches so nothing behind the browser reacts.
@@ -363,7 +398,7 @@ impl Browser {
             let mut long_pressed = false;
             let mut enter: Option<PathBuf> = None;
             let picking = self.selecting && matches!(self.purpose, Purpose::Open { .. });
-            egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show_rows(ui, 48.0, self.entries.len().max(1), |ui, range| {
                 if let Some(e) = &self.error {
                     ui.add_space(12.0);
                     ui.label(RichText::new(e).color(theme::TEXT_DIM));
@@ -371,7 +406,7 @@ impl Browser {
                     ui.add_space(12.0);
                     ui.label(RichText::new("Здесь нет подходящих файлов").color(theme::TEXT_DIM));
                 }
-                for e in &self.entries {
+                for e in self.entries.get(range).unwrap_or_default() {
                     let (icon, color) = if e.is_dir { (Icon::Folder, theme::ACCENT) } else { file_icon(&e.path) };
                     let mark = (picking && !e.is_dir).then(|| self.selected.contains(&e.path));
                     let row = entry_row(ui, &e.name, icon, color, mark);

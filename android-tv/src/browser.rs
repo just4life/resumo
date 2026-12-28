@@ -113,6 +113,9 @@ pub struct Browser {
     pub purpose: Purpose,
     dir: PathBuf,
     entries: Vec<Entry>,
+    scan: Option<std::sync::mpsc::Receiver<Result<Vec<Entry>, String>>>,
+    pending_focus: Option<PathBuf>,
+    local_rows: Option<(bool, std::sync::Arc<Vec<Row>>)> ,
     file_name: String,
     error: Option<String>,
     roots: Vec<(String, PathBuf)>,
@@ -229,7 +232,7 @@ impl NetView {
             ListState::Loading => {}
             ListState::Done(items) => {
                 let mut items: Vec<NetItem> = items.into_iter().filter(lan::is_openable).collect();
-                items.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| natural_key(&a.name).cmp(&natural_key(&b.name))));
+                items.sort_by_cached_key(|e| (!e.is_dir, natural_key(&e.name)));
                 self.items = items;
                 self.state = NetState::Ready;
                 self.loaded_at.get_or_insert_with(Instant::now);
@@ -263,6 +266,9 @@ impl Browser {
             purpose,
             dir: PathBuf::new(),
             entries: Vec::new(),
+            scan: None,
+            pending_focus: None,
+            local_rows: None,
             file_name: "playlist.m3u".to_owned(),
             error: None,
             roots,
@@ -315,14 +321,14 @@ impl Browser {
         self.list.focus = focus;
     }
 
-    fn enter(&mut self, dir: PathBuf) {
-        let wanted: &[&str] = match self.purpose {
+    fn scan_folder(dir: PathBuf, purpose: Purpose) -> Result<Vec<Entry>, String> {
+        let wanted: &[&str] = match purpose {
             Purpose::Open { .. } => &[],
             Purpose::Folder => &[],
             Purpose::Subtitle => playlist::SUBTITLE_EXTENSIONS,
             Purpose::SaveM3u => playlist::PLAYLIST_EXTENSIONS,
         };
-        let show_file = |p: &Path| match self.purpose {
+        let show_file = |p: &Path| match purpose {
             Purpose::Open { .. } => {
                 has_extension(p, playlist::MEDIA_EXTENSIONS) || has_extension(p, playlist::PLAYLIST_EXTENSIONS)
             }
@@ -339,26 +345,66 @@ impl Browser {
                         if name.starts_with('.') {
                             return None;
                         }
-                        let is_dir = path.is_dir();
+                        let is_dir = match e.file_type() {
+                            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                            _ => path.is_dir(),
+                        };
                         if is_dir && SYSTEM_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d)) {
                             return None;
                         }
                         (is_dir || show_file(&path)).then_some(Entry { path, name, is_dir })
                     })
                     .collect();
-                entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| natural_key(&a.name).cmp(&natural_key(&b.name))));
-                self.entries = entries;
-                self.error = None;
+                entries.sort_by_cached_key(|e| (!e.is_dir, natural_key(&e.name)));
+                Ok(entries)
             }
             Err(e) => {
-                self.entries.clear();
-                self.error = Some(if e.kind() == std::io::ErrorKind::PermissionDenied {
+                Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
                     "Нет доступа к этой папке".to_owned()
                 } else {
                     format!("Не удалось открыть папку: {e}")
-                });
+                })
             }
         }
+    }
+
+    fn poll_scan(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.scan else { return };
+        let result = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(30));
+                return;
+            }
+            Err(_) => Err("Не удалось прочитать папку".into()),
+            Ok(result) => result,
+        };
+        self.scan = None;
+        self.error = None;
+        match result {
+            Ok(list) => self.entries = list,
+            Err(message) => self.error = Some(message),
+        }
+        self.local_rows = None;
+        if let Some(child) = self.pending_focus.take().filter(|_| self.net.is_none()) {
+            if let Some(i) = self.rows(true).iter().position(|r| matches!(r, Row::Entry(e) if self.entries[*e].path == child)) {
+                self.list.focus = i;
+            }
+        }
+    }
+
+    fn enter(&mut self, dir: PathBuf) {
+        self.entries.clear();
+        self.error = Some("Загрузка…".into());
+        // Replacing the receiver discards late results from a previous folder.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let folder = dir.clone();
+        let purpose = self.purpose;
+        self.scan = Some(rx);
+        let _ = std::thread::Builder::new().name("folder".into()).spawn(move || {
+            let _ = tx.send(Self::scan_folder(folder, purpose));
+        });
+        self.pending_focus = None;
+        self.local_rows = None;
         self.dir = dir;
         self.list = ListNav::default();
     }
@@ -375,11 +421,7 @@ impl Browser {
             Some(p) if p != Path::new("/") && p != Path::new("/storage") && p != Path::new("/storage/emulated") => {
                 let (p, child) = (p.to_path_buf(), self.dir.clone());
                 self.enter(p);
-                // Back on the folder we just left.
-                let rows = self.rows(true);
-                if let Some(i) = rows.iter().position(|r| matches!(r, Row::Entry(e) if self.entries[*e].path == child)) {
-                    self.list.focus = i;
-                }
+                self.pending_focus = Some(child);
                 true
             }
             _ => false,
@@ -440,7 +482,12 @@ impl Browser {
         }
     }
 
-    fn rows(&self, has_access: bool) -> Vec<Row> {
+    fn rows(&self, has_access: bool) -> std::sync::Arc<Vec<Row>> {
+        if self.net.is_none() {
+            if let Some((access, rows)) = &self.local_rows {
+                if *access == has_access { return rows.clone(); }
+            }
+        }
         let mut rows = Vec::new();
         if let Some(net) = &self.net {
             if net.stack.is_empty() {
@@ -454,13 +501,13 @@ impl Browser {
                 }
                 rows.extend((0..net.items.len()).map(Row::NetEntry));
             }
-            return rows;
+            return std::sync::Arc::new(rows);
         }
         if !has_access {
             rows.push(Row::Access);
         }
         match self.purpose {
-            Purpose::Open { .. } if !self.media_files().is_empty() => rows.push(Row::WholeFolder),
+            Purpose::Open { .. } if self.entries.iter().any(|e| !e.is_dir && has_extension(&e.path, playlist::MEDIA_EXTENSIONS)) => rows.push(Row::WholeFolder),
             Purpose::Folder => rows.push(Row::WholeFolder),
             Purpose::SaveM3u => {
                 rows.push(Row::FileName);
@@ -469,7 +516,7 @@ impl Browser {
             _ => {}
         }
         rows.extend((0..self.entries.len()).map(Row::Entry));
-        rows
+        std::sync::Arc::new(rows)
     }
 
     /// Handles one remote press.
@@ -518,6 +565,9 @@ impl Browser {
     }
 
     fn handle_list(&mut self, press: Press, has_access: bool) -> Action {
+        if self.net.is_none() && self.scan.is_some() && !matches!(press.nav, Nav::Left | Nav::Back) {
+            return Action::None;
+        }
         let rows = self.rows(has_access);
         self.list.clamp(rows.len(), self.visible_rows);
         // An empty folder has nothing to be on: the arrows go to the sources.
@@ -694,6 +744,7 @@ impl Browser {
 
     /// Draws the browser over `rect`; `store` says which videos were seen.
     pub fn show(&mut self, ui: &mut Ui, rect: Rect, has_access: bool, store: &Store) {
+        self.poll_scan(ui.ctx());
         let mut came_from = None;
         if let Some(net) = &mut self.net {
             net.tick();
@@ -736,8 +787,9 @@ impl Browser {
         // The folder.
         let list = Rect::from_min_max(pos2(side.right() + 24.0, top), pos2(rect.right() - 40.0, bottom));
         let rows = self.rows(has_access);
+        if self.net.is_none() { self.local_rows = Some((has_access, rows.clone())); }
         self.visible_rows = ((list.height() + 4.0) / step).floor().max(1.0) as usize;
-        self.list.clamp(rows.len(), self.visible_rows);
+        if self.scan.is_none() || self.net.is_some() { self.list.clamp(rows.len(), self.visible_rows); }
         let end = (self.list.top + self.visible_rows).min(rows.len());
         for (slot, i) in (self.list.top..end).enumerate() {
             let r = Rect::from_min_size(pos2(list.left(), list.top() + slot as f32 * step), vec2(list.width(), tv::ROW_H));
