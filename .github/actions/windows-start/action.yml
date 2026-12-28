@@ -6,7 +6,7 @@ runs:
     - uses: msys2/setup-msys2@v2
       with:
         msystem: UCRT64
-        install: mingw-w64-ucrt-x86_64-mesa
+        install: mingw-w64-ucrt-x86_64-mesa mingw-w64-ucrt-x86_64-gdb
     - shell: msys2 {0}
       run: echo "MESA_BIN=$(cygpath -w /ucrt64/bin)" >> "$GITHUB_ENV"
     - shell: pwsh
@@ -34,5 +34,7 @@ runs:
           if (!$p.HasExited) { $p.Kill() }
           Get-Content "$env:RUNNER_TEMP\player.err" -Tail 40 -ErrorAction SilentlyContinue
           Get-Content "$env:APPDATA\Resumo Beta\startup.log" -Tail 24 -ErrorAction SilentlyContinue
-          $global:LASTEXITCODE = 0
+          if ($p.ExitCode -eq -1073741819) {
+            & "$env:MESA_BIN\gdb.exe" -nx -batch -ex 'set print thread-events off' -ex 'run' -ex 'bt 25' -ex 'info registers rip' -ex 'x/5i $pc' --args "$dir\resumo-beta.exe"
+          }
         }
