@@ -845,10 +845,9 @@ impl PlayerApp {
             self.android.multicast = on_network;
             platform::set_multicast(on_network);
         }
-        if self.android.browser.is_none() {
-            return;
-        }
-        if self.android.storage_checked.elapsed() > Duration::from_millis(800) {
+        let Some(browser) = self.android.browser.as_ref() else { return };
+        let browsing_files = !browser.on_videos() && !browser.on_network();
+        if browsing_files && self.android.storage_checked.elapsed() > Duration::from_millis(800) {
             self.android.storage_checked = Instant::now();
             let ok = platform::has_storage_access();
             if ok && !self.android.storage_ok {
@@ -858,7 +857,7 @@ impl PlayerApp {
             }
             self.android.storage_ok = ok;
         }
-        if !self.android.storage_ok {
+        if browsing_files && !self.android.storage_ok {
             ctx.request_repaint_after(Duration::from_millis(800));
         }
         let mut ask = false;

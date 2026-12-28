@@ -312,10 +312,87 @@ pub fn sdk_int() -> i32 {
 /// "All files access"), or at least videos and music, when "All files
 /// access" was refused or the phone has no page for it.
 pub fn has_storage_access() -> bool {
-    let all_files = sdk_int() >= 30
+    all_files_access() || media_permissions().iter().all(|p| permission_granted(p))
+}
+
+fn all_files_access() -> bool {
+    sdk_int() >= 30
         && with_env(|env, _| env.call_static_method("android/os/Environment", "isExternalStorageManager", "()Z", &[])?.z())
-            .unwrap_or(false);
-    all_files || media_permissions().iter().all(|p| permission_granted(p))
+            .unwrap_or(false)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VideoAccess { Denied, Selected, Full }
+
+const VIDEO: &str = "android.permission.READ_MEDIA_VIDEO";
+const SELECTED: &str = "android.permission.READ_MEDIA_VISUAL_USER_SELECTED";
+
+pub fn video_access() -> VideoAccess {
+    if all_files_access() || permission_granted(if sdk_int() >= 33 { VIDEO } else { "android.permission.READ_EXTERNAL_STORAGE" }) {
+        VideoAccess::Full
+    } else if sdk_int() >= 34 && permission_granted(SELECTED) {
+        VideoAccess::Selected
+    } else {
+        VideoAccess::Denied
+    }
+}
+
+pub fn request_video_access() {
+    on_main_thread(|| {
+        let perms: &[&str] = match sdk_int() {
+            34.. => &[VIDEO, SELECTED],
+            33 => &[VIDEO],
+            _ => &["android.permission.READ_EXTERNAL_STORAGE"],
+        };
+        request_permissions(perms, 8);
+    });
+}
+
+pub fn video_settings() {
+    open_settings("android.settings.APPLICATION_DETAILS_SETTINGS", true);
+}
+
+/// Used only from the library worker. Keep the Java cursor local to this
+/// session and release it even when the user closes the browser mid-query.
+pub struct VideoSource(GlobalRef);
+
+impl VideoSource {
+    pub fn open() -> Option<Self> {
+        with_env(|env, activity| {
+            let loader = env.call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+            let name = env.new_string("org.resumo.app.VideoCatalog")?;
+            let class = env.call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?.l()?;
+            let object = env.new_object(jni::objects::JClass::from(class), "(Landroid/content/Context;)V", &[JValue::Object(activity)])?;
+            Ok(Self(env.new_global_ref(object)?))
+        })
+    }
+
+    pub fn page(&self) -> Result<Option<String>, ()> {
+        with_env(|env, _| {
+            let row = env.call_method(self.0.as_obj(), "nextPage", "()Ljava/lang/String;", &[])?.l()?;
+            if row.is_null() { return Ok(None); }
+            let row = JString::from(row);
+            let text = env.get_string(&row)?.to_string_lossy().into_owned();
+            Ok(Some(text))
+        }).ok_or(())
+    }
+
+    pub fn preview(&self, id: i64) -> Option<Vec<u8>> {
+        with_env(|env, _| {
+            let data = env.call_method(self.0.as_obj(), "preview", "(J)[B", &[JValue::Long(id)])?.l()?;
+            if data.is_null() { return Ok(None); }
+            Ok(Some(env.convert_byte_array(jni::objects::JByteArray::from(data))?))
+        }).flatten().filter(|data| data.len() == 160 * 96 * 3)
+    }
+}
+
+impl Drop for VideoSource {
+    fn drop(&mut self) {
+        with_env(|env, _| {
+            env.call_method(self.0.as_obj(), "close", "()V", &[])?;
+            Ok(())
+        });
+    }
 }
 
 /// The runtime permissions that give access to videos and music.
@@ -378,14 +455,17 @@ pub fn request_storage_access() {
     {
         return;
     }
-    let perms = media_permissions();
+    request_permissions(media_permissions(), 1);
+}
+
+fn request_permissions(perms: &[&str], code: i32) {
     with_env(|env, activity| {
         let arr = env.new_object_array(perms.len() as i32, "java/lang/String", JObject::null())?;
         for (i, p) in perms.iter().enumerate() {
             let s = env.new_string(p)?;
             env.set_object_array_element(&arr, i as i32, s)?;
         }
-        env.call_method(activity, "requestPermissions", "([Ljava/lang/String;I)V", &[JValue::Object(&arr), JValue::Int(1)])?;
+        env.call_method(activity, "requestPermissions", "([Ljava/lang/String;I)V", &[JValue::Object(&arr), JValue::Int(code)])?;
         Ok(())
     });
 }

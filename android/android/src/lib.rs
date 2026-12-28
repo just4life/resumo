@@ -39,6 +39,10 @@ mod theme;
 mod twitch;
 #[path = "../../src/video.rs"]
 mod video;
+#[path = "../../src/video_catalog.rs"]
+mod video_catalog;
+#[path = "../../src/video_tab.rs"]
+mod video_tab;
 #[path = "../../src/vlc.rs"]
 mod vlc;
 #[path = "../../src/youtube.rs"]

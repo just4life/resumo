@@ -12,6 +12,7 @@ use crate::lan::{self, Lan, ListState, Listing, NetItem};
 use crate::playlist::{self, has_extension};
 use crate::theme::{self, Icon};
 use crate::vlc::Instance;
+use crate::video_tab::VideoTab;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Purpose {
@@ -58,6 +59,7 @@ pub struct Browser {
     /// to "Сеть" shows what was already found.
     lan: Option<Lan>,
     net: Option<NetView>,
+    videos: Option<VideoTab>,
 }
 
 /// The "Сеть" section: servers found on the network, or one of their folders.
@@ -181,14 +183,24 @@ impl Browser {
             inst: matches!(purpose, Purpose::Open { .. }).then(|| inst.clone()),
             lan: None,
             net: None,
+            videos: None,
         };
-        b.enter(dir);
+        if matches!(purpose, Purpose::Open { .. }) {
+            b.dir = dir;
+            b.videos = Some(VideoTab::default());
+        } else {
+            b.enter(dir);
+        }
         b
     }
 
     /// Whether the network section is showing (discovery needs multicast).
     pub fn on_network(&self) -> bool {
         self.net.is_some()
+    }
+
+    pub fn on_videos(&self) -> bool {
+        self.videos.is_some()
     }
 
     fn enter_network(&mut self) {
@@ -203,6 +215,7 @@ impl Browser {
 
     /// Re-reads the folder (after storage access was granted).
     pub fn refresh(&mut self) {
+        if self.on_videos() || self.on_network() { return; }
         let d = self.dir.clone();
         self.enter(d);
     }
@@ -288,6 +301,7 @@ impl Browser {
     /// "Back": stops picking files, or goes one folder up; returns false at a
     /// storage root.
     pub fn go_up(&mut self) -> bool {
+        if let Some(tab) = &mut self.videos { return tab.back(); }
         if self.selecting {
             self.selecting = false;
             self.selected.clear();
@@ -339,22 +353,42 @@ impl Browser {
                 }
                 ui.label(RichText::new(self.title()).strong().size(17.0).color(theme::TEXT));
             });
-            ui.horizontal_wrapped(|ui| {
-                let roots = self.roots.clone();
-                for (name, path) in roots {
-                    let on = self.net.is_none() && self.dir.starts_with(&path);
-                    if ui.add(egui::Button::selectable(on, name).min_size(vec2(0.0, 34.0))).clicked() {
-                        self.net = None;
-                        self.enter(path);
+            if result.is_some() { return; }
+            if let Purpose::Open { play } = self.purpose {
+                ui.horizontal(|ui| {
+                    let width = ((ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0).floor();
+                    let active = if self.on_videos() { 0 } else if self.on_network() { 2 } else { 1 };
+                    for (i, label) in ["Видео", "Папки", "Сеть"].into_iter().enumerate() {
+                        if ui.add_sized([width, 40.0], egui::Button::selectable(active == i, label)).clicked() && active != i {
+                            self.selected.clear();
+                            self.selecting = false;
+                            self.net = None;
+                            self.videos = None;
+                            self.scan = None;
+                            self.entries.clear();
+                            match i {
+                                0 => self.videos = Some(VideoTab::default()),
+                                1 => self.enter(self.dir.clone()),
+                                _ => self.enter_network(),
+                            }
+                        }
                     }
+                });
+                if let Some(tab) = &mut self.videos {
+                    result = tab.show(ui, play).map(|paths| Some(Outcome::Files(paths, play)));
+                    return;
                 }
-                if self.inst.is_some()
-                    && ui.add(egui::Button::selectable(self.net.is_some(), "Сеть").min_size(vec2(0.0, 34.0))).clicked()
-                    && self.net.is_none()
-                {
-                    self.enter_network();
-                }
-            });
+            }
+            if self.net.is_none() {
+                ui.horizontal_wrapped(|ui| {
+                    for (name, path) in self.roots.clone() {
+                        let on = self.dir.starts_with(&path);
+                        if ui.add(egui::Button::selectable(on, name).min_size(vec2(0.0, 34.0))).clicked() {
+                            self.enter(path);
+                        }
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 let can_up = match &self.net {
                     Some(net) => !net.stack.is_empty(),

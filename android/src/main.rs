@@ -14,6 +14,8 @@ mod taskbar;
 mod theme;
 mod twitch;
 mod video;
+#[cfg(test)]
+mod video_catalog;
 mod vlc;
 mod youtube;
 
