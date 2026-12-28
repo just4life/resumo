@@ -92,7 +92,7 @@ cp "$vlc_dir/classes.dex" "$stage/"
 # The app's own Java: the media session and the playback service (java/).
 javac_out="$work/java-classes"
 rm -rf "$javac_out" && mkdir -p "$javac_out"
-javac -nowarn -source 8 -target 8 -bootclasspath "$PLATFORM_JAR" -d "$javac_out" $(find java -name '*.java')
+javac -nowarn -source 8 -target 8 -bootclasspath "$PLATFORM_JAR" -d "$javac_out" "$here/../../shared/FrameWake.java" $(find java -name '*.java')
 "$BUILD_TOOLS/d8" --release --min-api "$API" --lib "$PLATFORM_JAR" --output "$javac_out" $(find "$javac_out" -name '*.class')
 cp "$javac_out/classes.dex" "$stage/classes2.dex"
 

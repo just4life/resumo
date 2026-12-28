@@ -295,7 +295,7 @@ impl PlayerApp {
             .gl
             .as_ref()
             .filter(|_| view.output != Output::Cpu)
-            .and_then(|gl| crate::surface::SurfaceVideo::new(gl, (1080, 1920), view.output == Output::Layer));
+            .and_then(|gl| crate::surface::SurfaceVideo::new(&cc.egui_ctx, gl, (1080, 1920), view.output == Output::Layer));
         #[cfg(target_os = "android")]
         let gpu_ok = gpu.is_some();
         #[cfg(not(target_os = "android"))]
@@ -453,6 +453,7 @@ impl PlayerApp {
                 self.selected = Some(index);
                 self.live = live::Detector::new(false);
                 self.smb_pending = Some((location, since));
+                if let Some(ctx) = self.events.repaint.lock().unwrap().as_ref() { ctx.request_repaint(); }
                 self.notify("Подключение к серверу…");
                 return;
             }
@@ -474,7 +475,7 @@ impl PlayerApp {
                 }
             } else {
                 self.status = None;
-                self.open_index(i, None, None);
+                self.open_index(i, Some(&name), None);
             }
             return;
         }
@@ -549,7 +550,8 @@ impl PlayerApp {
         let source = address.unwrap_or(&location).to_owned();
         #[cfg(target_os = "android")]
         let title = item.title.clone();
-        self.remember_position();
+        // A pending open already saved and stopped the previous file.
+        if address.is_none() { self.remember_position(); }
         self.player.stop();
         self.events.reset();
         self.sink.clear();
@@ -679,6 +681,8 @@ impl PlayerApp {
 
     /// Saves where the current video is, so it can continue from there later.
     fn remember_position(&mut self) {
+        #[cfg(target_os = "android")]
+        if self.smb_pending.is_some() || self.resolving.is_some() { return; }
         let Some(item) = self.playlist.current.and_then(|i| self.playlist.items.get(i)) else { return };
         // Live streams have no length and cannot be resumed.
         if self.is_live() {
@@ -1020,6 +1024,7 @@ impl PlayerApp {
         let Some(gpu) = &mut self.android.gpu else { return };
         let shown = gpu.frame(&gl, frame, window, size, hdr);
         let layer = gpu.is_layer();
+        let notified = gpu.wake.is_some();
         let layer_size = gpu.picture_size().or(size.map(|(w, h)| (w as f32, h as f32)));
         self.android.layer_picture = layer && size.is_some();
         if shown.reattached {
@@ -1049,13 +1054,15 @@ impl PlayerApp {
                 self.android.bars.feed(crate::zoom::find_bars(&px, PROBE_W, PROBE_H));
             }
         }
-        // No callback says a frame is ready: look for one often. In the
-        // video layer the picture needs no drawing, only the subtitles do.
+        // Native video needs UI frames for controls and subtitles only.
         if self.player.is_playing() {
             if layer {
                 let busy = self.android.controls_visible || self.android.view.cut_bars && !self.android.layer_picture;
-                let fast = busy || !self.android.layer_picture || self.player.subtitle_track() >= 0;
+                let fast = busy || !self.android.layer_picture || (!notified && self.player.subtitle_track() >= 0);
                 ctx.request_repaint_after(Duration::from_millis(if fast { 40 } else { 250 }));
+            } else if notified {
+                // Keep a fallback for surface recreation and lost callbacks.
+                ctx.request_repaint_after(Duration::from_millis(100));
             } else {
                 ctx.request_repaint();
             }

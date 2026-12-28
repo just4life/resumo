@@ -106,6 +106,24 @@ unsafe extern "C" fn on_vlc_event(event: *const vlc::libvlc_event_t, data: *mut 
     }
 }
 
+#[derive(PartialEq, Debug)]
+enum VideoDrag { Move, Scrub, Ignore }
+
+fn video_drag(windows: bool, primary: bool, secondary: bool, fullscreen: bool, picture: bool) -> VideoDrag {
+    if windows && primary {
+        if picture && !fullscreen { VideoDrag::Move } else { VideoDrag::Ignore }
+    } else if (windows && secondary) || (!windows && primary) {
+        VideoDrag::Scrub
+    } else {
+        VideoDrag::Ignore
+    }
+}
+
+fn scrub_target(start: i64, dx: f32, width: f32, length: Option<i64>) -> i64 {
+    let offset = (dx / width.max(1.0) * HOLD_SCRUB_MS as f32) as i64;
+    start.saturating_add(offset).clamp(0, length.unwrap_or(i64::MAX).max(0))
+}
+
 pub struct PlayerApp {
     // Field order matters: the player must be dropped before the sink and the
     // event flags it holds raw pointers to.
@@ -1344,57 +1362,40 @@ impl PlayerApp {
             self.hold_dragged = false;
             return;
         }
-        if cfg!(windows) && !secondary { self.hold_scrub = None; }
-        // A scrub in progress follows the pointer sideways.
-        if let Some((start_ms, origin_x, applied)) = self.hold_scrub {
-            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            if let Some(x) = ctx.input(|i| i.pointer.interact_pos()).map(|p| p.x) {
-                let dx = (x - origin_x) / resp.rect.width().max(1.0);
-                let ms = start_ms + (dx * HOLD_SCRUB_MS as f32) as i64;
-                let ms = match self.player.length() {
-                    Some(len) => ms.clamp(0, len),
-                    None => ms.max(0),
-                };
-                if (ms - applied).abs() >= 250 {
-                    self.player.set_time(ms);
-                    self.hold_scrub = Some((start_ms, origin_x, ms));
-                }
-            }
-            return;
-        }
         let (origin, pos, start, now) =
             ctx.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos(), i.pointer.press_start_time(), i.time));
         let moved = origin.zip(pos).is_some_and(|(o, p)| o.distance(p) > HOLD_SLOP);
-        if moved {
+        if moved || self.hold_scrub.is_some() {
             if self.boosting {
                 self.boosting = false;
                 self.player.set_rate(self.rate);
             }
-            if cfg!(windows) && primary {
-                if !self.hold_dragged && !self.fullscreen && self.has_picture() {
+            match video_drag(cfg!(windows), primary, secondary, self.fullscreen, self.has_picture()) {
+                VideoDrag::Move if !self.hold_dragged => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
-                self.hold_dragged = true;
-                return;
-            }
-            let can_scrub = self.is_active() && self.player.is_seekable() && !self.is_live();
-            match (can_scrub, origin) {
-                (true, Some(o)) => {
-                    let ms = self.player.time();
-                    self.hold_scrub = Some((ms, o.x, ms));
-                    ctx.request_repaint();
+                VideoDrag::Scrub if self.is_active() && self.player.is_seekable() && !self.is_live() => {
+                    if let Some((o, p)) = origin.zip(pos) {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        let (initial, from, last) = self.hold_scrub.unwrap_or_else(|| {
+                            let ms = self.player.time();
+                            (ms, o.x, ms)
+                        });
+                        let target = scrub_target(initial, p.x - from, resp.rect.width(), self.player.length());
+                        // Apply even a short swipe on its first movement.
+                        let change = (target - last).abs() >= 250;
+                        if change { self.player.set_time(target); }
+                        self.hold_scrub = Some((initial, from, if change { target } else { last }));
+                    }
                 }
-                // Nothing to scrub (paused, a live stream, ...).
-                _ => self.hold_dragged = true,
+                _ => {}
             }
+            self.hold_dragged = true;
         } else if primary && !self.boosting && !self.hold_dragged {
             if start.is_some_and(|t| now - t >= HOLD_DELAY) {
                 if self.player.is_playing() && self.has_picture() {
                     self.boosting = true;
                     self.player.set_rate(HOLD_RATE);
-                } else {
-                    // Paused or nothing shown: nothing to speed up.
-                    self.hold_dragged = true;
                 }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(30));
@@ -2736,6 +2737,43 @@ fn trim_float(v: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_mouse_bindings() {
+        use VideoDrag::*;
+        assert_eq!(video_drag(true, true, false, false, true), Move);
+        assert_eq!(video_drag(true, true, false, true, true), Ignore);
+        assert_eq!(video_drag(true, false, true, true, true), Scrub);
+        assert_eq!(video_drag(true, false, true, false, true), Scrub);
+        assert_eq!(video_drag(false, true, false, false, true), Scrub);
+        assert_eq!(video_drag(false, false, true, false, true), Ignore);
+        assert_eq!(scrub_target(30_000, 100., 1000., Some(60_000)), 42_000);
+        assert_eq!(scrub_target(30_000, -500., 1000., Some(60_000)), 0);
+        assert_eq!(scrub_target(30_000, 500., 1000., Some(60_000)), 60_000);
+    }
+
+    #[test]
+    fn secondary_swipe_does_not_click_menu() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let mut frame = |events: Vec<Event>| {
+            let mut state = (false, false);
+            let _ = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                let area = ui.allocate_rect(ui.max_rect(), Sense::click_and_drag());
+                state = (area.is_pointer_button_down_on() && ui.input(|i| i.pointer.secondary_down()), area.secondary_clicked());
+            });
+            state
+        };
+        let button = |x, pressed| Event::PointerButton {
+            pos: pos2(x, 40.), button: PointerButton::Secondary, pressed, modifiers: Default::default(),
+        };
+        frame(vec![]);
+        frame(vec![Event::PointerMoved(pos2(40.,40.)), button(40., true)]);
+        assert!(frame(vec![Event::PointerMoved(pos2(120.,40.))]).0);
+        assert!(!frame(vec![button(120., false)]).1);
+        frame(vec![button(120., true)]);
+        assert!(frame(vec![button(120., false)]).1);
+    }
 
     #[test]
     fn time_formatting() {

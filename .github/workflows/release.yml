@@ -81,11 +81,21 @@ jobs:
         working-directory: windows
       - uses: actions/upload-artifact@v4
         with:
-          name: windows
-          path: |
-            windows/dist/Resumo-Beta-windows-x64.zip
-            windows/dist/Resumo-Beta-Setup-*.exe
-            windows/dist/Resumo-Beta-Setup-*.zip
+          name: windows-portable
+          path: windows/dist/Resumo-Beta-windows-x64.zip
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup
+          path: windows/dist/Resumo-Beta-Setup-*.exe
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup-zip
+          path: windows/dist/Resumo-Beta-Setup-*.zip
+          compression-level: 0
           if-no-files-found: error
 
   android:

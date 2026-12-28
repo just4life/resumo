@@ -28,6 +28,8 @@ mod playlist;
 mod sites;
 #[path = "../../src/store.rs"]
 mod store;
+#[path = "../../../shared/frame_wake.rs"]
+mod frame_wake;
 mod surface;
 #[path = "../../src/taskbar.rs"]
 mod taskbar;

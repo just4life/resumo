@@ -29,6 +29,8 @@ mod readahead;
 mod barprobe;
 #[path = "../../src/bar_samples.rs"]
 mod bar_samples;
+#[path = "../../../shared/frame_wake.rs"]
+mod frame_wake;
 mod surface;
 #[path = "../../src/osk.rs"]
 mod osk;

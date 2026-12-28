@@ -118,6 +118,7 @@ struct VideoView {
 }
 
 pub struct SurfaceVideo {
+    pub wake: Option<std::sync::Arc<egui::Context>>,
     awindow: GlobalRef,
     /// The video layout listener (see the module doc).
     listener: GlobalRef,
@@ -147,7 +148,7 @@ impl SurfaceVideo {
     /// Sets up the surfaces and libVLC's `AWindow` around them, with the
     /// picture in a video layer if `layer`. Needs the GL context current, on
     /// the thread that will draw.
-    pub fn new(gl: &glow::Context, window: (i32, i32), layer: bool) -> Option<Self> {
+    pub fn new(ctx: &egui::Context, gl: &glow::Context, window: (i32, i32), layer: bool) -> Option<Self> {
         unsafe {
             let program = program(gl).map_err(|e| log::warn!("video shader: {e}")).ok()?;
             let quad = gl.create_buffer().ok()?;
@@ -212,6 +213,7 @@ impl SurfaceVideo {
             // copy yet (on some GPUs it would come out opaque black).
             let layer = |st, oes| Layer { st, oes, last_stamp: 0, target: None, id: None };
             Some(Self {
+                wake: crate::frame_wake::bind(ctx, &video, &subs),
                 awindow,
                 listener,
                 video: layer(video, video_oes),

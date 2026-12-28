@@ -306,7 +306,7 @@ impl PlayerApp {
             .gl
             .as_ref()
             .filter(|_| view.output != Output::Cpu)
-            .and_then(|gl| crate::surface::SurfaceVideo::new(gl, (1920, 1080), view.output == Output::Layer));
+            .and_then(|gl| crate::surface::SurfaceVideo::new(&cc.egui_ctx, gl, (1920, 1080), view.output == Output::Layer));
         #[cfg(target_os = "android")]
         let gpu_ok = gpu.is_some();
         #[cfg(not(target_os = "android"))]
@@ -477,7 +477,9 @@ impl PlayerApp {
                 self.playlist.current = Some(index);
                 self.selected = Some(index);
                 self.live = live::Detector::new(false);
+                self.android.probe = None;
                 self.smb_pending = Some((location, since));
+                if let Some(ctx) = self.events.repaint.lock().unwrap().as_ref() { ctx.request_repaint(); }
                 self.notify("Подключение к серверу…");
                 return;
             }
@@ -499,7 +501,7 @@ impl PlayerApp {
                 }
             } else {
                 self.status = None;
-                self.open_index(i, None, None);
+                self.open_index(i, Some(&name), None);
             }
             return;
         }
@@ -574,7 +576,8 @@ impl PlayerApp {
         let source = address.unwrap_or(&location).to_owned();
         #[cfg(target_os = "android")]
         let title = item.title.clone();
-        self.remember_position();
+        // A pending open already saved and stopped the previous file.
+        if address.is_none() { self.remember_position(); }
         self.ended = false;
         #[cfg(target_os = "android")]
         if let Some(control) = self.android.reader.take() { control.stop(); }
@@ -763,6 +766,8 @@ impl PlayerApp {
 
     /// Saves where the current video is, so it can continue from there later.
     fn remember_position(&mut self) {
+        #[cfg(target_os = "android")]
+        if self.smb_pending.is_some() || self.resolving.is_some() { return; }
         if self.ended {
             return;
         }

@@ -1370,6 +1370,7 @@ impl PlayerApp {
         let Some(gpu) = &mut self.android.gpu else { return };
         let shown = gpu.frame(&gl, frame, window, size, hdr);
         let layer = gpu.is_layer();
+        let notified = gpu.wake.is_some();
         let layer_size = gpu.picture_size().or(size.map(|(w, h)| (w as f32, h as f32)));
         self.android.layer_picture = layer && size.is_some();
         if size.is_none() {
@@ -1392,8 +1393,11 @@ impl PlayerApp {
             if layer {
                 let busy = self.bar_visible() || self.android.tv.panel.is_some() || self.android.tv.seek.is_some()
                     || self.android.layer_zoom_sync != LayerZoomSync::Idle || self.android.probe.is_some();
-                let fast = busy || !self.android.layer_picture || self.player.subtitle_track() >= 0;
+                let fast = busy || !self.android.layer_picture || (!notified && self.player.subtitle_track() >= 0);
                 ctx.request_repaint_after(Duration::from_millis(if fast { 40 } else { 250 }));
+            } else if notified {
+                // Keep a fallback for surface recreation and lost callbacks.
+                ctx.request_repaint_after(Duration::from_millis(100));
             } else {
                 ctx.request_repaint();
             }
