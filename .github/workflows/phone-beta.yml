@@ -34,6 +34,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: android/android
+          cache-on-failure: true
           key: ${{ matrix.abi }}
       - name: Build and verify phone APK
         working-directory: android
@@ -69,7 +70,15 @@ jobs:
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           image='system-images;android-34;google_apis;x86_64'
           sdkmanager "emulator" "$image"
-          echo no | avdmanager create avd --force -n phone -k "$image" --device pixel_4
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd --force -n phone -k "$image" --device pixel_4 -p "$ANDROID_AVD_HOME/phone.avd"
+          # Some command-line tools write the descriptor under the XDG
+          # config directory even when the emulator searches ~/.android.
+          test -f "$ANDROID_AVD_HOME/phone.avd/config.ini"
+          printf 'avd.ini.encoding=UTF-8\npath=%s/phone.avd\ntarget=android-34\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/phone.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx phone
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
       - name: Create local test video
         if: matrix.abi == 'x86_64'
         timeout-minutes: 2
