@@ -60,8 +60,25 @@ jobs:
           path: android/dist/Resumo-Beta-android-arm64.apk
           if-no-files-found: error
           compression-level: 0
+      - name: Prepare Android 14 system image
+        if: matrix.abi == 'x86_64'
+        timeout-minutes: 5
+        run: |
+          mkdir -p phone-check
+          sudo setfacl -m u:"$USER":rw /dev/kvm
+          image='system-images;android-34;google_apis;x86_64'
+          sdkmanager "$image"
+          echo no | avdmanager create avd --force -n phone -k "$image" --device pixel_4
+      - name: Create local test video
+        if: matrix.abi == 'x86_64'
+        timeout-minutes: 2
+        run: |
+          python -m pip install -q imageio-ffmpeg==0.6.0
+          ffmpeg=$(python -c 'import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())')
+          "$ffmpeg" -loglevel error -f lavfi -i testsrc2=size=320x180:rate=12 -t 30 -c:v libx264 -preset ultrafast sample.mp4
       - name: Check MediaStore on Android 14
         if: matrix.abi == 'x86_64'
+        timeout-minutes: 6
         run: bash .github/scripts/phone-videos.sh
       - uses: actions/upload-artifact@v4
         if: always() && matrix.abi == 'x86_64'

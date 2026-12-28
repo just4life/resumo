@@ -3,21 +3,24 @@
 set -euo pipefail
 mkdir -p phone-check
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-sudo setfacl -m u:"$USER":rw /dev/kvm
-image='system-images;android-34;google_apis;x86_64'
-sdkmanager 'emulator' "$image" >/dev/null
-echo no | avdmanager create avd --force -n phone -k "$image" --device pixel_4
-emulator -avd phone -no-window -gpu swiftshader_indirect -no-audio -no-snapshot -no-boot-anim -camera-back none >phone-check/emulator.log 2>&1 &
+export ANDROID_SERIAL=emulator-5554
+adb start-server
+emulator -avd phone -port 5554 -no-window -gpu swiftshader -no-audio -no-snapshot -no-boot-anim -camera-back none >phone-check/emulator.log 2>&1 &
 emu=$!
-trap 'adb logcat -d -t 600 >phone-check/device.log || true; kill "$emu" || true' EXIT
-sudo apt-get -qq update
-sudo apt-get -qq install --no-install-recommends -y ffmpeg >/dev/null
-ffmpeg -loglevel error -f lavfi -i testsrc2=size=320x180:rate=12 -t 30 -c:v libx264 -preset ultrafast sample.mp4
-timeout 180 adb wait-for-device
-for i in {1..120}; do
-    if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then break; fi
+cleanup() {
+    timeout 10 adb logcat -d -t 900 >phone-check/device.log || true
+    tail -30 phone-check/emulator.log
+    kill "$emu" || true
+}
+trap cleanup EXIT
+for i in {1..70}; do
+    kill -0 "$emu" || exit 1
+    if [ "$(timeout 2 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
     sleep 2
 done
+test "$i" -lt 70 || { echo "Emulator boot timed out"; exit 1; }
+adb shell input keyevent KEYCODE_WAKEUP
+adb shell wm dismiss-keyguard
 adb shell wm size 720x1280
 adb shell wm density 320
 adb shell input keyevent 82
