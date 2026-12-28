@@ -46,11 +46,20 @@ shot() {
 }
 launch
 shot denied
+adb shell input tap 205 508
+sleep 2
+shot permission
 adb shell am force-stop "$pkg"
 adb shell pm grant "$pkg" android.permission.READ_MEDIA_VIDEO
 launch
 shot videos
-adb shell input tap 265 360
+# At 720x1280 the first row starts below the search field at y=365.
+adb shell input swipe 280 435 280 435 900
+sleep 1
+adb shell input tap 280 602
+sleep 1
+shot selection
+adb shell input tap 148 1140
 sleep 5
 shot playing
 adb shell dumpsys media_session > phone-check/session.txt
