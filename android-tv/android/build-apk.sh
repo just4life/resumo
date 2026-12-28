@@ -57,8 +57,12 @@ for abi in $ABIS; do
     if [ ! -f "$vlc_dir/jni/$abi/libvlc.so" ]; then
         if [ ! -f "$aar" ]; then
             mkdir -p "$work"
-            curl -fL -o "$aar" \
-                "https://repo1.maven.org/maven2/org/videolan/android/libvlc-all/$VLC_VERSION/libvlc-all-$VLC_VERSION.aar"
+            artifact="org/videolan/android/libvlc-all/$VLC_VERSION/libvlc-all-$VLC_VERSION.aar"
+            # Only move a complete AAR into the cache. Both URLs serve Maven Central.
+            curl -fsSL --retry 2 --retry-max-time 45 --connect-timeout 15 -o "$aar.part" "https://repo.maven.apache.org/maven2/$artifact" ||
+                curl -fsSL --retry 3 --retry-max-time 60 --connect-timeout 15 -o "$aar.part" "https://repo1.maven.org/maven2/$artifact"
+            unzip -tq "$aar.part" >/dev/null
+            mv "$aar.part" "$aar"
         fi
         mkdir -p "$vlc_dir"
         unzip -qo "$aar" "jni/$abi/*" -d "$vlc_dir"

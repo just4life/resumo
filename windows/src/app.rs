@@ -2758,10 +2758,11 @@ mod tests {
         let ctx = egui::Context::default();
         let mut frame = |events: Vec<Event>| {
             let mut state = (false, false);
-            let _ = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+            let output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
                 let area = ui.allocate_rect(ui.max_rect(), Sense::click_and_drag());
                 state = (area.is_pointer_button_down_on() && ui.input(|i| i.pointer.secondary_down()), area.secondary_clicked());
             });
+            output.drop_without_applying_deltas();
             state
         };
         let button = |x, pressed| Event::PointerButton {
