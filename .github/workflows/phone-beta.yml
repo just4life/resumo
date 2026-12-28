@@ -66,8 +66,9 @@ jobs:
         run: |
           mkdir -p phone-check
           sudo setfacl -m u:"$USER":rw /dev/kvm
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           image='system-images;android-34;google_apis;x86_64'
-          sdkmanager "$image"
+          sdkmanager "emulator" "$image"
           echo no | avdmanager create avd --force -n phone -k "$image" --device pixel_4
       - name: Create local test video
         if: matrix.abi == 'x86_64'
