@@ -335,7 +335,11 @@ pub struct VideoCallbacks {
     pub opaque: *mut c_void,
 }
 
+#[path = "../../shared/playback.rs"]
+mod playback;
+
 pub struct MediaPlayer {
+    pub snapshot: playback::Snapshot,
     raw: *mut libvlc_media_player_t,
     inst: *mut libvlc_instance_t,
     /// What the current callbacks media opens its stream with.
@@ -355,6 +359,7 @@ impl MediaPlayer {
             libvlc_video_set_mouse_input(raw, 0);
         }
         Ok(Self {
+            snapshot: Default::default(),
             raw,
             inst: instance.raw,
             #[cfg(target_os = "android")]
@@ -376,6 +381,7 @@ impl MediaPlayer {
     /// last keyframe so that the picture is back at once (paused too).
     #[cfg(target_os = "android")]
     pub fn restart_video(&self) {
+        self.snapshot.invalidate();
         unsafe {
             let id = libvlc_video_get_track(self.raw);
             if id >= 0 {
@@ -391,9 +397,11 @@ impl MediaPlayer {
     /// The decoded picture's size, once the video is playing.
     #[cfg(target_os = "android")]
     pub fn video_size(&self) -> Option<(u32, u32)> {
-        let (mut w, mut h) = (0, 0);
-        let ok = unsafe { libvlc_video_get_size(self.raw, 0, &mut w, &mut h) } == 0;
-        (ok && w > 0 && h > 0).then_some((w, h))
+        self.snapshot.read(|v| &mut v.video_size, || {
+            let (mut w, mut h) = (0, 0);
+            let ok = unsafe { libvlc_video_get_size(self.raw, 0, &mut w, &mut h) } == 0;
+            (ok && w > 0 && h > 0).then_some((w, h))
+        })
     }
 
     #[cfg(target_os = "android")]
@@ -469,6 +477,7 @@ impl MediaPlayer {
     /// Loads a local path or a URL (anything with `://`), with libVLC
     /// options for it such as `:smb-user=…`.
     pub fn set_media(&self, location: &str, options: &[String]) -> Result<(), String> {
+        self.snapshot.invalidate();
         let c = CString::new(location).map_err(|e| e.to_string())?;
         unsafe {
             let md = if location.contains("://") {
@@ -495,6 +504,7 @@ impl MediaPlayer {
     /// with the player stopped.
     #[cfg(target_os = "android")]
     pub fn set_media_stream(&self, open: OpenStream, options: &[String], subtitles: &[String]) -> Result<(), String> {
+        self.snapshot.invalidate();
         unsafe extern "C" fn open_cb(opaque: *mut c_void, datap: *mut *mut c_void, sizep: *mut u64) -> c_int {
             let open = &*(opaque as *const OpenStream);
             match open() {
@@ -548,38 +558,54 @@ impl MediaPlayer {
     }
 
     pub fn play(&self) -> bool {
+        self.snapshot.invalidate();
         unsafe { libvlc_media_player_play(self.raw) == 0 }
     }
     pub fn set_pause(&self, pause: bool) {
+        self.snapshot.invalidate();
         unsafe { libvlc_media_player_set_pause(self.raw, pause as c_int) }
     }
     pub fn stop(&self) {
+        self.snapshot.invalidate();
         unsafe { libvlc_media_player_stop(self.raw) }
     }
     pub fn is_playing(&self) -> bool {
-        unsafe { libvlc_media_player_is_playing(self.raw) != 0 }
+        self.snapshot.read(|v| &mut v.is_playing, || {
+            unsafe { libvlc_media_player_is_playing(self.raw) != 0 }
+        })
     }
     pub fn is_seekable(&self) -> bool {
-        unsafe { libvlc_media_player_is_seekable(self.raw) != 0 }
+        self.snapshot.read(|v| &mut v.is_seekable, || {
+            unsafe { libvlc_media_player_is_seekable(self.raw) != 0 }
+        })
     }
     /// Media length in milliseconds, or `None` when unknown.
     pub fn length(&self) -> Option<i64> {
-        let l = unsafe { libvlc_media_player_get_length(self.raw) };
-        (l > 0).then_some(l)
+        self.snapshot.read(|v| &mut v.length, || {
+            let l = unsafe { libvlc_media_player_get_length(self.raw) };
+            (l > 0).then_some(l)
+        })
     }
     pub fn time(&self) -> i64 {
-        unsafe { libvlc_media_player_get_time(self.raw) }.max(0)
+        self.snapshot.read(|v| &mut v.time, || {
+            unsafe { libvlc_media_player_get_time(self.raw) }.max(0)
+        })
     }
     pub fn set_time(&self, ms: i64) {
+        self.snapshot.invalidate();
         unsafe { libvlc_media_player_set_time(self.raw, ms.max(0)) }
     }
     pub fn position(&self) -> f32 {
-        unsafe { libvlc_media_player_get_position(self.raw) }.max(0.0)
+        self.snapshot.read(|v| &mut v.position, || {
+            unsafe { libvlc_media_player_get_position(self.raw) }.max(0.0)
+        })
     }
     pub fn set_position(&self, pos: f32) {
+        self.snapshot.invalidate();
         unsafe { libvlc_media_player_set_position(self.raw, pos.clamp(0.0, 1.0)) }
     }
     pub fn set_rate(&self, rate: f32) {
+        self.snapshot.invalidate();
         unsafe {
             libvlc_media_player_set_rate(self.raw, rate);
         }
@@ -598,9 +624,12 @@ impl MediaPlayer {
         unsafe { collect_tracks(libvlc_audio_get_track_description(self.raw)) }
     }
     pub fn audio_track(&self) -> i32 {
-        unsafe { libvlc_audio_get_track(self.raw) }
+        self.snapshot.read(|v| &mut v.audio_track, || {
+            unsafe { libvlc_audio_get_track(self.raw) }
+        })
     }
     pub fn set_audio_track(&self, id: i32) -> bool {
+        self.snapshot.invalidate();
         unsafe { libvlc_audio_set_track(self.raw, id) == 0 }
     }
     pub fn set_audio_delay_ms(&self, ms: i64) {
@@ -613,9 +642,12 @@ impl MediaPlayer {
         unsafe { collect_tracks(libvlc_video_get_spu_description(self.raw)) }
     }
     pub fn subtitle_track(&self) -> i32 {
-        unsafe { libvlc_video_get_spu(self.raw) }
+        self.snapshot.read(|v| &mut v.subtitle_track, || {
+            unsafe { libvlc_video_get_spu(self.raw) }
+        })
     }
     pub fn set_subtitle_track(&self, id: i32) -> bool {
+        self.snapshot.invalidate();
         unsafe { libvlc_video_set_spu(self.raw, id) == 0 }
     }
     pub fn set_subtitle_delay_ms(&self, ms: i64) {

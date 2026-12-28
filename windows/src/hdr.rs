@@ -57,9 +57,29 @@ impl Found {
     }
 }
 
+/// Bounded process cache, including SDR results. Stat and file parsing
+/// both happen on workers. Failed opens and unknown mtimes are not cached.
+pub fn cached(path: &Path) -> Option<HdrInfo> {
+    type Key = (std::path::PathBuf, u64, std::time::SystemTime);
+    static CACHE: std::sync::Mutex<Vec<(Key, Option<HdrInfo>)>> = std::sync::Mutex::new(Vec::new());
+    let meta = path.metadata().ok()?;
+    let Ok(modified) = meta.modified() else { return probe(path); };
+    let key = (path.to_owned(), meta.len(), modified);
+    if let Some((_, hit)) = CACHE.lock().ok()?.iter().find(|(k, _)| k == &key) { return *hit; }
+    let file = File::open(path).ok()?;
+    let answer = probe_file(file);
+    let mut cache = CACHE.lock().ok()?;
+    if cache.len() >= 64 { cache.remove(0); }
+    cache.push((key, answer));
+    answer
+}
+
 /// Reads the metadata of a local file. `None` means SDR or unknown.
 pub fn probe(path: &Path) -> Option<HdrInfo> {
-    let mut f = File::open(path).ok()?;
+    probe_file(File::open(path).ok()?)
+}
+
+fn probe_file(mut f: File) -> Option<HdrInfo> {
     let mut head = [0u8; 12];
     f.read_exact(&mut head).ok()?;
     f.seek(SeekFrom::Start(0)).ok()?;
@@ -229,26 +249,43 @@ mod mkv {
 mod mp4 {
     use super::*;
 
-    const CONTAINERS: [&[u8; 4]; 6] = [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"];
-    const MAX_MOOV: u64 = 64 << 20;
-
+    /// Skip sample tables, artwork and media payloads. Only stsd needs
+    /// buffering. Bound the number of header reads on damaged files.
     pub fn probe(f: &mut (impl Read + Seek), len: u64) -> Option<Found> {
-        let mut pos = 0;
-        while pos + 8 <= len {
-            let h = read_vec(f, pos, 16.min((len - pos) as usize))?;
-            let (size, header) = match be(&h[..4]) {
-                0 => (len - pos, 8),
-                1 if h.len() >= 16 => (be(&h[8..16]), 16),
-                s => (s, 8),
+        let mut budget = 8192;
+        scan(f, 0, len, 0, &mut budget)
+    }
+
+    fn scan(f: &mut (impl Read + Seek), mut pos: u64, end: u64, depth: u8, budget: &mut usize) -> Option<Found> {
+        if depth > 8 { return None; }
+        let mut header = [0u8; 16];
+        while end.checked_sub(pos)? >= 8 && *budget > 0 {
+            *budget -= 1;
+            f.seek(SeekFrom::Start(pos)).ok()?;
+            f.read_exact(&mut header[..8]).ok()?;
+            let (size, skip) = match be(&header[..4]) {
+                0 => (end - pos, 8),
+                1 => {
+                    f.read_exact(&mut header[8..]).ok()?;
+                    (be(&header[8..]), 16)
+                }
+                size => (size, 8),
             };
-            if size < header {
-                return None;
-            }
-            if &h[4..8] == b"moov" {
-                let data = read_vec(f, pos + header, (size - header).min(MAX_MOOV) as usize)?;
-                return Some(walk(&data, &mut Found::default()).unwrap_or_default());
-            }
+            if size < skip || size > end - pos { return None; }
+            let start = pos + skip;
             pos += size;
+            match &header[4..8] {
+                b"stsd" if (8..=4 << 20).contains(&(size - skip)) => {
+                    let data = read_vec(f, start + 8, (size - skip - 8) as usize)?;
+                    for (_, entry) in boxes(&data) {
+                        if let Some(found) = entry.get(78..).and_then(sample_entry) { return Some(found); }
+                    }
+                }
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                    if let Some(found) = scan(f, start, pos, depth + 1, budget) { return Some(found); }
+                }
+                _ => {}
+            }
         }
         None
     }
@@ -270,27 +307,6 @@ mod mp4 {
             data = &data[size as usize..];
         }
         out
-    }
-
-    /// Walks moov looking for the first video sample entry that says anything.
-    fn walk(data: &[u8], found: &mut Found) -> Option<Found> {
-        for (kind, payload) in boxes(data) {
-            if kind == *b"stsd" {
-                // FullBox header + entry count, then sample entries.
-                let entries = payload.get(8..)?;
-                for (_, entry) in boxes(entries) {
-                    // VisualSampleEntry has 78 bytes of fixed fields.
-                    if let Some(f) = entry.get(78..).and_then(sample_entry) {
-                        return Some(f);
-                    }
-                }
-            } else if CONTAINERS.contains(&&kind) {
-                if let Some(f) = walk(payload, found) {
-                    return Some(f);
-                }
-            }
-        }
-        None
     }
 
     pub(super) fn sample_entry(children: &[u8]) -> Option<Found> {
@@ -527,6 +543,20 @@ mod hevc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mp4_skips_large_tables_and_reads_nested_colour() {
+        let mut entry = vec![0; 78];
+        entry.extend(mp4_box(b"colr", b"nclx\x00\x01\x00\x10\x00\x01"));
+        let mut stsd = vec![0; 8];
+        stsd.extend(mp4_box(b"hvc1", &entry));
+        let mut body = mp4_box(b"free", &vec![0; 128 * 1024]);
+        body.extend(mp4_box(b"stsd", &stsd));
+        let data = mp4_box(b"moov", &mp4_box(b"trak", &body));
+        let found = mp4::probe(&mut std::io::Cursor::new(&data), data.len() as u64).unwrap();
+        assert_eq!(found.result().unwrap().transfer, Transfer::Pq);
+        assert!(mp4::probe(&mut std::io::Cursor::new(&data), 10).is_none());
+    }
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()

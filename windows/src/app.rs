@@ -115,6 +115,8 @@ pub struct PlayerApp {
     events: Arc<Events>,
 
     texture: Option<TextureHandle>,
+    sdr: Option<crate::video::SdrTexture>,
+    direct: Option<egui::TextureId>,
     frame_serial: u64,
     frame_size: (f32, f32),
 
@@ -122,6 +124,8 @@ pub struct PlayerApp {
     hdr_gl: Option<hdr_gl::Shared>,
     /// What the current file's metadata says, even if conversion is off.
     hdr: Option<HdrInfo>,
+    probing: Option<(String, mpsc::Receiver<Option<HdrInfo>>)>,
+    prefetch: Option<std::thread::JoinHandle<()>>,
     /// The current video is requested as P010 and tone-mapped by us.
     hdr_active: bool,
     /// The newest frame is P010 (drawn by `hdr_gl` instead of `texture`).
@@ -279,10 +283,14 @@ impl PlayerApp {
             sink,
             events,
             texture: None,
+            sdr: None,
+            direct: None,
             frame_serial: 0,
             frame_size: (0.0, 0.0),
             hdr_gl,
             hdr: None,
+            probing: None,
+            prefetch: None,
             hdr_active: false,
             hdr_frame: false,
             hdr_wait: None,
@@ -379,6 +387,7 @@ impl PlayerApp {
         self.hdr_active = false;
         self.hdr_wait = None;
         self.resolving = None;
+        self.probing = None;
 
         // A page of Twitch or YouTube is not a stream: ask the site where
         // the stream is first, without holding up the window meanwhile.
@@ -397,6 +406,19 @@ impl PlayerApp {
             return;
         }
         self.live = live::Detector::new(false);
+        if !location.contains("://") {
+            let (tx, rx) = mpsc::channel();
+            let file = PathBuf::from(&location);
+            let ctx = self.events.repaint.lock().unwrap().clone();
+            if std::thread::Builder::new().name("hdr-probe".into()).spawn(move || {
+                let _ = tx.send(hdr::cached(&file));
+                if let Some(ctx) = ctx { ctx.request_repaint(); }
+            }).is_ok() {
+                self.probing = Some((location, rx));
+                return;
+            }
+            self.hdr = hdr::probe(Path::new(&location));
+        }
         self.start_media(&location, &location, None);
     }
 
@@ -404,8 +426,6 @@ impl PlayerApp {
     /// of Twitch or YouTube), with the sound from `audio` if it comes apart.
     /// The player is stopped and the state reset by `play_index`.
     fn start_media(&mut self, location: &str, address: &str, audio: Option<&str>) {
-        // libVLC doesn't report the transfer function, so read it ourselves.
-        self.hdr = if location.contains("://") { None } else { hdr::probe(Path::new(location)) };
         self.hdr_active = self.hdr.is_some()
             && self.hdr_gl.is_some()
             && !self.store.hdr_off
@@ -419,7 +439,9 @@ impl PlayerApp {
             return;
         }
         // A live stream has nowhere to continue from.
-        self.resume_at = if self.live.expects_live() { None } else { self.store.position(location) };
+        if !self.resume_quietly {
+            self.resume_at = if self.live.expects_live() { None } else { self.store.position(location) };
+        }
         if !self.player.play() {
             self.notify("Не удалось начать воспроизведение");
         }
@@ -427,6 +449,21 @@ impl PlayerApp {
 
     /// Takes a site's answer about the stream, once it is there.
     fn poll_resolving(&mut self) {
+        if let Some((location, rx)) = self.probing.take() {
+            if !self.playlist.current.and_then(|i| self.playlist.items.get(i)).is_some_and(|it| it.location == location) {
+                return;
+            }
+            self.hdr = match rx.try_recv() {
+                Ok(info) => info,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.probing = Some((location, rx));
+                    return;
+                }
+                Err(_) => None,
+            };
+            self.start_media(&location, &location, None);
+            return;
+        }
         let Some((location, site, rx)) = self.resolving.take() else { return };
         let result = match rx.try_recv() {
             Ok(result) => result,
@@ -620,7 +657,7 @@ impl PlayerApp {
     }
 
     fn has_picture(&self) -> bool {
-        self.texture.is_some() || self.hdr_frame
+        self.direct.is_some() || self.texture.is_some() || self.hdr_frame
     }
 
     fn toggle_pause(&mut self) {
@@ -630,7 +667,7 @@ impl PlayerApp {
             }
             return;
         }
-        if self.resolving.is_some() {
+        if self.resolving.is_some() || self.probing.is_some() {
             return;
         }
         let playing = self.player.is_playing();
@@ -655,6 +692,7 @@ impl PlayerApp {
         self.clip = None;
         self.clip_preview = None;
         self.resolving = None;
+        self.probing = None;
         self.live = live::Detector::default();
     }
 
@@ -935,6 +973,7 @@ impl PlayerApp {
 
     /// Saves where the current video is, so it can continue from there later.
     fn remember_position(&mut self) {
+        if self.probing.is_some() || self.resolving.is_some() { return; }
         let Some(item) = self.playlist.current.and_then(|i| self.playlist.items.get(i)) else { return };
         // Live streams have no length and cannot be resumed.
         if self.is_live() {
@@ -1078,10 +1117,20 @@ impl PlayerApp {
 
     // ------------------------------------------------------------ per frame
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    fn poll(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_resolving();
         self.poll_chat();
         if self.events.playing.swap(false, Ordering::SeqCst) {
+            if !self.playlist.shuffle && self.playlist.repeat != Repeat::One &&
+                self.prefetch.as_ref().is_none_or(|t| t.is_finished()) {
+                if let Some(item) = self.playlist.current.and_then(|i| self.playlist.items.get(i + 1))
+                    .filter(|it| !it.location.contains("://") && !it.location.starts_with("\\\\")) {
+                    let path = PathBuf::from(&item.location);
+                    self.prefetch = std::thread::Builder::new().name("hdr-next".into()).spawn(move || {
+                        let _ = hdr::cached(&path);
+                    }).ok();
+                }
+            }
             // The audio output exists only once playback started.
             self.player.set_volume(self.volume);
             self.player.set_mute(self.muted);
@@ -1133,31 +1182,27 @@ impl PlayerApp {
             self.store.save_async();
         }
 
-        let serial = self.sink.with_frame(|f| f.serial);
-        if serial != self.frame_serial {
-            self.frame_serial = serial;
-            // P010 frames are uploaded by the HDR renderer while painting.
-            let (format, w, h) = self.sink.with_frame(|f| (f.format, f.width, f.height));
-            self.hdr_frame = w > 0 && format == PixelFormat::P010;
-            let image = self.sink.with_frame(|f| {
-                (f.width > 0 && f.format == PixelFormat::Rgba)
-                    .then(|| egui::ColorImage::from_rgba_unmultiplied([f.width, f.height], &f.pixels))
-            });
-            if self.hdr_frame {
-                self.hdr_wait = None;
-                self.frame_size = (w as f32, h as f32);
+        let f = self.sink.snapshot();
+        if f.serial != self.frame_serial {
+            self.frame_serial = f.serial;
+            self.hdr_frame = f.width > 0 && f.format == PixelFormat::P010;
+            self.direct = None;
+            if f.width > 0 { self.frame_size = (f.width as f32, f.height as f32); }
+            if self.hdr_frame { self.hdr_wait = None; }
+            if f.width > 0 && !self.hdr_frame {
+                self.direct = crate::video::SdrTexture::upload(&mut self.sdr, frame, &f);
             }
-            match image {
-                Some(img) => {
-                    self.frame_size = (img.size[0] as f32, img.size[1] as f32);
-                    match &mut self.texture {
-                        Some(t) if t.size() == img.size => t.set(img, TextureOptions::LINEAR),
-                        _ => self.texture = Some(ctx.load_texture("video", img, TextureOptions::LINEAR)),
-                    }
+            if f.width > 0 && !self.hdr_frame && self.direct.is_none() {
+                let img = egui::ColorImage::from_rgba_unmultiplied([f.width, f.height], &f.pixels);
+                match &mut self.texture {
+                    Some(t) if t.size() == img.size => t.set(img, TextureOptions::LINEAR),
+                    _ => self.texture = Some(ctx.load_texture("video", img, TextureOptions::LINEAR)),
                 }
-                None => self.texture = None,
+            } else {
+                self.texture = None;
             }
         }
+        drop(f);
         self.apply_subtitle_margin();
         self.poll_saved_frames(ctx);
         self.poll_clip(ctx);
@@ -1299,6 +1344,7 @@ impl PlayerApp {
             self.hold_dragged = false;
             return;
         }
+        if cfg!(windows) && !secondary { self.hold_scrub = None; }
         // A scrub in progress follows the pointer sideways.
         if let Some((start_ms, origin_x, applied)) = self.hold_scrub {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1336,6 +1382,7 @@ impl PlayerApp {
                 (true, Some(o)) => {
                     let ms = self.player.time();
                     self.hold_scrub = Some((ms, o.x, ms));
+                    ctx.request_repaint();
                 }
                 // Nothing to scrub (paused, a live stream, ...).
                 _ => self.hold_dragged = true,
@@ -2269,6 +2316,8 @@ impl PlayerApp {
                 self.playlist.remove(i);
                 self.selected = None;
                 if was_current {
+                    self.probing = None;
+                    self.resolving = None;
                     self.player.stop();
                     self.events.reset();
                     self.sink.clear();
@@ -2290,9 +2339,9 @@ impl PlayerApp {
             let uv = self.crop.uv_rect(w, h);
             let aspect = (uv.width() * w) / (uv.height() * h);
             let target = crop::fit(rect, aspect);
-            match (&self.texture, &self.hdr_gl, self.hdr) {
+            match (self.direct.or_else(|| self.texture.as_ref().map(|t| t.id())), &self.hdr_gl, self.hdr) {
                 (Some(tex), _, _) => {
-                    ui.painter().image(tex.id(), target, uv, Color32::WHITE);
+                    ui.painter().image(tex, target, uv, Color32::WHITE);
                 }
                 (None, Some(renderer), Some(info)) => {
                     hdr_gl::paint(ui, renderer, &self.sink, target, uv, info, self.hdr_white());
@@ -2527,8 +2576,9 @@ impl eframe::App for PlayerApp {
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let _pass = self.player.snapshot.begin();
         let ctx = ui.ctx().clone();
-        self.poll(&ctx);
+        self.poll(&ctx, frame);
         self.handle_input(&ctx);
         match self.thumb_bar.update(frame, &ctx, self.player.is_playing(), self.playlist.items.len()) {
             Some(taskbar::Action::Prev) => self.prev(),

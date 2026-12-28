@@ -2749,6 +2749,7 @@ impl eframe::App for PlayerApp {
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let _pass = self.player.snapshot.begin();
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         self.handle_input(&ctx);

@@ -24,10 +24,10 @@
 name: Release builds
 
 on:
-  # Only the versioned release notes on beta opt this build into publication.
+  # Build an installable beta for testing. A push never publishes a release.
   push:
     branches: [beta]
-    paths: ['.github/beta/1.2.8-beta.2.md']
+    paths: ['.github/beta/1.2.10-beta.1.md']
   release:
     types: [published]
   workflow_dispatch:
@@ -45,7 +45,7 @@ env:
   # libVLC version from build-apk.sh.
   VLC_WINDOWS_VERSION: 3.0.24
   # The release being built, empty when there is none.
-  TAG: ${{ github.event_name == 'push' && '1.2.8-beta.2' || github.event.release.tag_name || inputs.tag }}
+  TAG: ${{ github.event_name == 'push' && '1.2.10-beta.1' || github.event.release.tag_name || inputs.tag }}
 
 jobs:
   windows:
@@ -89,8 +89,6 @@ jobs:
           if-no-files-found: error
 
   android:
-    # Only the packaging retry immediately following beta.2 reuses signed APKs.
-    if: github.event.before != '970ddb2fcef0f7e759f4a9c3428eff86f7fa6f2e'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -142,55 +140,17 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: >-
-      !cancelled() && needs.windows.result == 'success' &&
-      (needs.android.result == 'success' || (needs.android.result == 'skipped' && github.event.before == '970ddb2fcef0f7e759f4a9c3428eff86f7fa6f2e')) &&
-      (github.event_name == 'release' || inputs.tag != '' || (github.event_name == 'push' && github.ref == 'refs/heads/beta'))
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     needs: [windows, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
     steps:
-      - uses: actions/checkout@v4
-        if: github.event_name == 'push'
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/beta
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - name: Reuse the two signed beta.2 packages from the original build
-        if: needs.android.result == 'skipped'
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 50895837677
-          pattern: android*
-          merge-multiple: true
-          path: dist
-      - name: Verify the original beta.2 binaries
-        if: needs.android.result == 'skipped'
-        run: |
-          echo 'b4030577c9908a7a804a8a56957ad59314e94a65c75e4d91e130506b9e985ac7  dist/Resumo-Beta-android-arm64.apk' | sha256sum -c -
-          echo '048d910934ff533c2a73d292707029b6e40093e4c318cd7b9db11527799509c2  dist/Resumo-Beta-androidtv.apk' | sha256sum -c -
-      - name: Publish the beta without replacing the stable release
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          files=(dist/Resumo-Beta-windows-x64.zip "dist/Resumo-Beta-Setup-$TAG.exe" "dist/Resumo-Beta-Setup-$TAG.zip"
-                 dist/Resumo-Beta-android-arm64.apk dist/Resumo-Beta-androidtv.apk)
-          for file in "${files[@]}"; do test -s "$file"; done
-          unzip -Z1 dist/Resumo-Beta-windows-x64.zip | grep -Fx 'Resumo-Beta/resumo-beta.exe'
-          # A delayed Windows runner might already have finished publication.
-          if gh release view "$TAG" --json isPrerelease --jq .isPrerelease | grep -Fx true; then
-            exit 0
-          fi
-          gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title "Resumo Beta 2 (1.2.8-beta.2)" --notes-file ".github/beta/$TAG.md" "${files[@]}"
       - name: Attach the files to an existing beta release
         if: github.event_name != 'push'
         env:

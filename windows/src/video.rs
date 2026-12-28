@@ -4,7 +4,7 @@
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_uint, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::vlc::{PlayerHandle, VideoCallbacks};
 
@@ -56,7 +56,10 @@ pub struct VideoSink {
     /// the format, lock, unlock and display callbacks, which libVLC serialises.
     back: UnsafeCell<Vec<u8>>,
     layout: UnsafeCell<Layout>,
-    front: Mutex<Frame>,
+    front: Mutex<Arc<Frame>>,
+    // Used only by display_cb, like back. While a reader holds a snapshot
+    // the callback can publish the next frame without waiting for OpenGL.
+    spare: UnsafeCell<Vec<u8>>,
     /// Ask libVLC for P010 instead of RGBA from the next format negotiation.
     want_p010: AtomicBool,
     player: OnceLock<PlayerHandle>,
@@ -83,7 +86,8 @@ impl VideoSink {
                 pitches: [0; 2],
                 plane1: 0,
             }),
-            front: Mutex::new(Frame::default()),
+            front: Mutex::new(Arc::default()),
+            spare: UnsafeCell::new(Vec::new()),
             want_p010: AtomicBool::new(false),
             player: OnceLock::new(),
             repaint: Box::new(repaint),
@@ -103,16 +107,18 @@ impl VideoSink {
 
     /// Runs `f` with the current frame.
     pub fn with_frame<R>(&self, f: impl FnOnce(&Frame) -> R) -> R {
-        f(&self.front.lock().unwrap())
+        let frame = self.snapshot();
+        f(&frame)
+    }
+
+    pub fn snapshot(&self) -> Arc<Frame> {
+        self.front.lock().unwrap().clone()
     }
 
     /// Forgets the current picture (used when playback stops).
     pub fn clear(&self) {
         let mut front = self.front.lock().unwrap();
-        front.width = 0;
-        front.height = 0;
-        front.pixels.clear();
-        front.serial += 1;
+        *front = Arc::new(Frame { serial: front.serial.wrapping_add(1), ..Default::default() });
     }
 
     /// Callback table pointing at `self`; `self` must outlive the player.
@@ -200,29 +206,122 @@ unsafe extern "C" fn lock_cb(opaque: *mut c_void, planes: *mut *mut c_void) -> *
 
 unsafe extern "C" fn display_cb(opaque: *mut c_void, _picture: *mut c_void) {
     let sink = &*(opaque as *const VideoSink);
-    let back = &*sink.back.get();
+    let back = &mut *sink.back.get();
     let layout = &*sink.layout.get();
     let (w, h) = (layout.width, layout.height);
-    // (offset in `back`, pitch, bytes per row, rows) of each plane.
-    let planes = match layout.format {
-        PixelFormat::Rgba => vec![(0, layout.pitches[0], w * 4, h)],
-        PixelFormat::P010 => {
-            let (cw, ch) = chroma_size(w, h);
-            vec![(0, layout.pitches[0], w * 2, h), (layout.plane1, layout.pitches[1], cw * 4, ch)]
-        }
+    let spare = &mut *sink.spare.get();
+    if layout.format == PixelFormat::Rgba && layout.pitches[0] == w * 4 {
+        // VLC asks for a new pointer in lock_cb for each picture. Preserve
+        // its padded allocation but only expose the visible rows to GL.
+        spare.resize(back.len(), 0);
+        std::mem::swap(spare, back);
+        spare.truncate(w * h * 4);
+    } else if layout.format == PixelFormat::Rgba {
+        spare.clear();
+        pack(spare, back, layout.pitches[0], w * 4, h);
+    } else {
+        let (cw, ch) = chroma_size(w, h);
+        spare.clear();
+        pack(spare, back, layout.pitches[0], w * 2, h);
+        pack(spare, &back[layout.plane1..], layout.pitches[1], cw * 4, ch);
+    }
+    let old = {
+        let mut slot = sink.front.lock().unwrap();
+        let serial = slot.serial.wrapping_add(1);
+        std::mem::replace(&mut *slot, Arc::new(Frame {
+            width: w, height: h, format: layout.format, pixels: std::mem::take(spare), serial,
+        }))
     };
-    {
-        let mut front = sink.front.lock().unwrap();
-        front.width = w;
-        front.height = h;
-        front.format = layout.format;
-        front.pixels.clear();
-        for (offset, pitch, row, rows) in planes {
-            for y in 0..rows {
-                front.pixels.extend_from_slice(&back[offset + y * pitch..offset + y * pitch + row]);
-            }
+    if let Ok(mut old) = Arc::try_unwrap(old) {
+        // Keep the initialized bytes for a direct buffer swap next frame.
+        if layout.format == PixelFormat::Rgba && layout.pitches[0] == w * 4 {
+            old.pixels.resize(back.len(), 0);
         }
-        front.serial += 1;
+        *spare = old.pixels;
     }
     (sink.repaint)();
+}
+
+fn pack(out: &mut Vec<u8>, plane: &[u8], pitch: usize, width: usize, height: usize) {
+    if pitch == width {
+        out.extend_from_slice(&plane[..width * height]);
+    } else {
+        out.reserve(width * height);
+        for row in plane.chunks_exact(pitch).take(height) {
+            out.extend_from_slice(&row[..width]);
+        }
+    }
+}
+
+/// One eframe-owned native texture, resized in place on format changes.
+pub struct SdrTexture {
+    texture: eframe::glow::Texture,
+    id: egui::TextureId,
+    size: (usize, usize),
+}
+
+impl SdrTexture {
+    pub fn upload(slot: &mut Option<Self>, frame: &mut eframe::Frame, f: &Frame) -> Option<egui::TextureId> {
+        use eframe::glow::{self, HasContext as _};
+        let gl = frame.gl()?.clone();
+        unsafe {
+            if slot.is_none() {
+                let texture = gl.create_texture().ok()?;
+                let id = frame.register_native_glow_texture(texture);
+                *slot = Some(Self { texture, id, size: (0, 0) });
+            }
+            let t = slot.as_mut()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(t.texture));
+            let data = glow::PixelUnpackData::Slice(Some(&f.pixels));
+            let (w, h) = (f.width as i32, f.height as i32);
+            if t.size != (f.width, f.height) {
+                for key in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, key, glow::LINEAR as i32);
+                }
+                for key in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, key, glow::CLAMP_TO_EDGE as i32);
+                }
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w, h, 0, glow::RGBA, glow::UNSIGNED_BYTE, data);
+                if gl.get_error() != glow::NO_ERROR {
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    return None;
+                }
+                t.size = (f.width, f.height);
+            } else {
+                gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w, h, glow::RGBA, glow::UNSIGNED_BYTE, data);
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            Some(t.id)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn packing_skips_padding_and_preserves_chroma() {
+        let mut out = Vec::new();
+        pack(&mut out, &[1,2,0,0,3,4,0,0], 4, 2, 2);
+        pack(&mut out, &[5,6], 2, 2, 1);
+        assert_eq!(out, [1,2,3,4,5,6]);
+    }
+
+    #[test]
+    fn published_frame_is_stable_across_swaps_and_clear() {
+        let sink = VideoSink::new(|| {});
+        unsafe {
+            *sink.layout.get() = Layout { width: 2, height: 1, format: PixelFormat::Rgba, pitches: [8,0], plane1: 16 };
+            *sink.back.get() = vec![1; 16];
+            let ptr = &sink as *const _ as *mut c_void;
+            display_cb(ptr, std::ptr::null_mut());
+            let first = sink.snapshot();
+            (*sink.back.get()).fill(2);
+            display_cb(ptr, std::ptr::null_mut());
+            assert_eq!(sink.snapshot().pixels, vec![2; 8]);
+            sink.clear();
+            assert_eq!(first.pixels, vec![1; 8]);
+            assert_eq!(sink.snapshot().width, 0);
+        }
+    }
 }

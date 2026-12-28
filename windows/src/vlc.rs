@@ -434,7 +434,11 @@ pub struct VideoCallbacks {
     pub opaque: *mut c_void,
 }
 
+#[path = "../../shared/playback.rs"]
+mod playback;
+
 pub struct MediaPlayer {
+    pub snapshot: playback::Snapshot,
     raw: *mut libvlc_media_player_t,
     inst: *mut libvlc_instance_t,
 }
@@ -467,7 +471,7 @@ impl MediaPlayer {
             libvlc_video_set_key_input(raw, 0);
             libvlc_video_set_mouse_input(raw, 0);
         }
-        Ok(Self { raw, inst: instance.raw })
+        Ok(Self { raw, inst: instance.raw, snapshot: Default::default() })
     }
 
     /// Valid as long as this player is.
@@ -497,6 +501,7 @@ impl MediaPlayer {
     /// Loads a local path or a URL (anything with `://`), with libVLC
     /// options for this media only (`:start-time=10`, `:sout=...`).
     pub fn set_media_with(&self, location: &str, options: &[String]) -> Result<(), String> {
+        self.snapshot.invalidate();
         let c = CString::new(location).map_err(|e| e.to_string())?;
         let options: Vec<CString> =
             options.iter().map(|o| CString::new(o.as_str()).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
@@ -519,16 +524,21 @@ impl MediaPlayer {
     }
 
     pub fn play(&self) -> bool {
+        self.snapshot.invalidate();
         unsafe { libvlc_media_player_play(self.raw) == 0 }
     }
     pub fn set_pause(&self, pause: bool) {
+        self.snapshot.invalidate();
         unsafe { libvlc_media_player_set_pause(self.raw, pause as c_int) }
     }
     pub fn stop(&self) {
+        self.snapshot.invalidate();
         unsafe { libvlc_media_player_stop(self.raw) }
     }
     pub fn is_playing(&self) -> bool {
-        unsafe { libvlc_media_player_is_playing(self.raw) != 0 }
+        self.snapshot.read(|v| &mut v.is_playing, || {
+            unsafe { libvlc_media_player_is_playing(self.raw) != 0 }
+        })
     }
     pub fn state(&self) -> State {
         match unsafe { libvlc_media_player_get_state(self.raw) } {
@@ -538,26 +548,37 @@ impl MediaPlayer {
         }
     }
     pub fn is_seekable(&self) -> bool {
-        unsafe { libvlc_media_player_is_seekable(self.raw) != 0 }
+        self.snapshot.read(|v| &mut v.is_seekable, || {
+            unsafe { libvlc_media_player_is_seekable(self.raw) != 0 }
+        })
     }
     /// Media length in milliseconds, or `None` when unknown.
     pub fn length(&self) -> Option<i64> {
-        let l = unsafe { libvlc_media_player_get_length(self.raw) };
-        (l > 0).then_some(l)
+        self.snapshot.read(|v| &mut v.length, || {
+            let l = unsafe { libvlc_media_player_get_length(self.raw) };
+            (l > 0).then_some(l)
+        })
     }
     pub fn time(&self) -> i64 {
-        unsafe { libvlc_media_player_get_time(self.raw) }.max(0)
+        self.snapshot.read(|v| &mut v.time, || {
+            unsafe { libvlc_media_player_get_time(self.raw) }.max(0)
+        })
     }
     pub fn set_time(&self, ms: i64) {
+        self.snapshot.invalidate();
         unsafe { libvlc_media_player_set_time(self.raw, ms.max(0)) }
     }
     pub fn position(&self) -> f32 {
-        unsafe { libvlc_media_player_get_position(self.raw) }.max(0.0)
+        self.snapshot.read(|v| &mut v.position, || {
+            unsafe { libvlc_media_player_get_position(self.raw) }.max(0.0)
+        })
     }
     pub fn set_position(&self, pos: f32) {
+        self.snapshot.invalidate();
         unsafe { libvlc_media_player_set_position(self.raw, pos.clamp(0.0, 1.0)) }
     }
     pub fn set_rate(&self, rate: f32) {
+        self.snapshot.invalidate();
         unsafe {
             libvlc_media_player_set_rate(self.raw, rate);
         }
@@ -576,9 +597,12 @@ impl MediaPlayer {
         unsafe { collect_tracks(libvlc_audio_get_track_description(self.raw)) }
     }
     pub fn audio_track(&self) -> i32 {
-        unsafe { libvlc_audio_get_track(self.raw) }
+        self.snapshot.read(|v| &mut v.audio_track, || {
+            unsafe { libvlc_audio_get_track(self.raw) }
+        })
     }
     pub fn set_audio_track(&self, id: i32) {
+        self.snapshot.invalidate();
         unsafe {
             libvlc_audio_set_track(self.raw, id);
         }
@@ -593,9 +617,12 @@ impl MediaPlayer {
         unsafe { collect_tracks(libvlc_video_get_spu_description(self.raw)) }
     }
     pub fn subtitle_track(&self) -> i32 {
-        unsafe { libvlc_video_get_spu(self.raw) }
+        self.snapshot.read(|v| &mut v.subtitle_track, || {
+            unsafe { libvlc_video_get_spu(self.raw) }
+        })
     }
     pub fn set_subtitle_track(&self, id: i32) {
+        self.snapshot.invalidate();
         unsafe {
             libvlc_video_set_spu(self.raw, id);
         }

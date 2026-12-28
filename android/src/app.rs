@@ -1304,6 +1304,7 @@ impl PlayerApp {
     /// going on to the next video, and only the sound while locked.
     #[cfg(target_os = "android")]
     fn background_tick(&mut self) {
+        let _pass = self.player.snapshot.begin();
         self.media_actions();
         self.poll_events();
         if DISABLE_VIDEO_WHEN_LOCKED && self.player.is_playing() && platform::screen_locked() {
@@ -2961,6 +2962,7 @@ impl eframe::App for PlayerApp {
         let ctx = ui.ctx().clone();
         #[cfg(target_os = "android")]
         let _bg = self.background_lock(&ctx);
+        let _pass = self.player.snapshot.begin();
         #[cfg(target_os = "android")]
         self.video_back();
         self.poll(&ctx);
