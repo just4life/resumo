@@ -20,10 +20,24 @@ trap 'rm -rf "$STAGE"' EXIT
 # offsets. ASLR then breaks Rust thread initialization before main(). Keep
 # GCC's CRT and library search paths but use LLVM's MinGW linker for the EXE.
 LLD=$(command -v ld.lld) || { echo "Install lld to build Resumo for Windows" >&2; exit 1; }
-ln -s "$LLD" "$STAGE/ld.lld"
-ln -s "$LLD" "$STAGE/x86_64-w64-mingw32-ld.lld"
+export LLD STAGE
+# Put the driver override before rustc's own -B options. Some MinGW GCC
+# packages ignore -fuse-ld and unconditionally search for "ld".
+cat > "$STAGE/linker" <<'DRIVER'
+#!/bin/sh
+exec x86_64-w64-mingw32-gcc -B"$STAGE/" "$@"
+DRIVER
+cat > "$STAGE/ld" <<'LINK'
+#!/bin/sh
+set -eu
+"$LLD" --version > "$STAGE/linker-used"
+exec "$LLD" "$@"
+LINK
+chmod +x "$STAGE/linker" "$STAGE/ld"
+ln -s ld "$STAGE/x86_64-w64-mingw32-ld"
 cargo rustc --locked --release --target x86_64-pc-windows-gnu --bin resumo -- \
-    -C link-arg="-B$STAGE/" -C link-arg=-fuse-ld=lld
+    -C linker="$STAGE/linker" -C linker-flavor=gcc
+cat "$STAGE/linker-used"
 EXE="$TARGET_DIR/x86_64-pc-windows-gnu/release/resumo.exe"
 x86_64-w64-mingw32-objdump -p "$EXE" > "$STAGE/pe.txt"
 # This x64 image needs DIR64 relocations only, with ASLR left enabled.
