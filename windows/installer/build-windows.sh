@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds dist/Resumo-Beta-windows-x64.zip and dist/Resumo-Beta-Setup-<version>.exe (also zipped)
-# from Linux. Needs: rustup target x86_64-pc-windows-gnu, mingw-w64, lld, nsis, zip,
+# from Linux. Needs: rustup target x86_64-pc-windows-gnu, mingw-w64, clang, lld, nsis, zip,
 # and VLC_LIB_DIR pointing at the x64 folder of the VideoLAN.LibVLC.Windows
 # NuGet package (libvlc.dll, libvlccore.dll, libvlc.lib, plugins/).
 # VERSION overrides the version from Cargo.toml (the release workflow passes
@@ -19,25 +19,18 @@ trap 'rm -rf "$STAGE"' EXIT
 # Older MinGW ld.bfd emits PE base relocations for section-relative TLS
 # offsets. ASLR then breaks Rust thread initialization before main(). Keep
 # GCC's CRT and library search paths but use LLVM's MinGW linker for the EXE.
-LLD=$(command -v ld.lld) || { echo "Install lld to build Resumo for Windows" >&2; exit 1; }
-export LLD STAGE
-# Put the driver override before rustc's own -B options. Some MinGW GCC
-# packages ignore -fuse-ld and unconditionally search for "ld".
+ld.lld --version
 cat > "$STAGE/linker" <<'DRIVER'
 #!/bin/sh
-exec x86_64-w64-mingw32-gcc -B"$STAGE/" "$@"
-DRIVER
-cat > "$STAGE/ld" <<'LINK'
-#!/bin/sh
 set -eu
-"$LLD" --version > "$STAGE/linker-used"
-exec "$LLD" "$@"
-LINK
-chmod +x "$STAGE/linker" "$STAGE/ld"
-ln -s ld "$STAGE/x86_64-w64-mingw32-ld"
+gcc_dir=$(dirname "$(x86_64-w64-mingw32-gcc -print-libgcc-file-name)")
+crt_dir=$(dirname "$(x86_64-w64-mingw32-gcc -print-file-name=crt2.o)")
+exec clang --target=x86_64-w64-windows-gnu -fuse-ld=lld \
+    -B"$gcc_dir/" -B"$crt_dir/" -L"$gcc_dir" -L"$crt_dir" "$@"
+DRIVER
+chmod +x "$STAGE/linker"
 cargo rustc --locked --release --target x86_64-pc-windows-gnu --bin resumo -- \
     -C linker="$STAGE/linker" -C linker-flavor=gcc
-cat "$STAGE/linker-used"
 EXE="$TARGET_DIR/x86_64-pc-windows-gnu/release/resumo.exe"
 x86_64-w64-mingw32-objdump -p "$EXE" > "$STAGE/pe.txt"
 # This x64 image needs DIR64 relocations only, with ASLR left enabled.
