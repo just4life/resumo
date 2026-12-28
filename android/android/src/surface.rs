@@ -485,20 +485,18 @@ impl SurfaceVideo {
     fn update(&mut self, gl: &glow::Context, frame: &mut eframe::Frame, video: bool, size: (u32, u32), mode: i32) -> bool {
         let matrix = self.matrix.clone();
         let layer = if video { &mut self.video } else { &mut self.subs };
-        let Some((stamp, m)) = platform::with_env(|env, _| {
+        let Some(Some((stamp, m))) = platform::with_env(|env, _| {
             env.call_method(layer.st.as_obj(), "updateTexImage", "()V", &[])?;
             let stamp = env.call_method(layer.st.as_obj(), "getTimestamp", "()J", &[])?.j()?;
+            if stamp == layer.last_stamp { return Ok(None); }
             let arr = <&JFloatArray>::from(matrix.as_obj());
             env.call_method(layer.st.as_obj(), "getTransformMatrix", "([F)V", &[JValue::Object(arr)])?;
             let mut m = [0f32; 16];
             env.get_float_array_region(arr, 0, &mut m)?;
-            Ok((stamp, m))
+            Ok(Some((stamp, m)))
         }) else {
             return false;
         };
-        if stamp == layer.last_stamp {
-            return false;
-        }
         layer.last_stamp = stamp;
         layer.matrix = m;
         unsafe {

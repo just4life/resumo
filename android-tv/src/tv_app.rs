@@ -1019,12 +1019,11 @@ impl PlayerApp {
         let seek_focus = tv.bar_focus == BarFocus::Seek && tv.panel.is_none();
         let track = if seek_focus { track.expand2(vec2(0.0, 3.0)) } else { track };
         p.rect_filled(track, track.height() / 2.0, Color32::from_white_alpha((70.0 * alpha) as u8));
-        let fill = Rect::from_min_max(track.min, pos2(track.left() + track.width() * frac.clamp(0.0, 1.0), track.max.y));
         let fill_color = if at_edge { LIVE_COLOR } else { theme::ACCENT };
-        p.rect_filled(fill, track.height() / 2.0, fill_color.gamma_multiply(alpha));
+        let playhead = super::paint_seek_fill(p, track, frac, fill_color.gamma_multiply(alpha));
         if seek_focus {
-            p.circle_filled(pos2(fill.right(), track.center().y), 11.0, white);
-            p.circle_stroke(pos2(fill.right(), track.center().y), 13.0, Stroke::new(2.0, theme::ACCENT.gamma_multiply(alpha)));
+            p.circle_filled(pos2(playhead, track.center().y), 11.0, white);
+            p.circle_stroke(pos2(playhead, track.center().y), 13.0, Stroke::new(2.0, theme::ACCENT.gamma_multiply(alpha)));
         }
         let time_font = FontId::monospace(17.0);
         if is_live {
@@ -1042,7 +1041,7 @@ impl PlayerApp {
         if let Some(s) = &tv.seek {
             let d = s.target - self.player.time();
             let sign = if d < 0 { "−" } else { "+" };
-            let x = fill.right().clamp(track.left() + 40.0, track.right() - 40.0);
+            let x = playhead.clamp(track.left() + 40.0, track.right() - 40.0);
             p.text(pos2(x, y - 26.0), Align2::CENTER_CENTER, format!("{sign}{}", format_time(d.abs())), FontId::proportional(17.0), white);
         }
 
@@ -1377,14 +1376,17 @@ impl PlayerApp {
         // On the video layer only the subtitles need to be drawn by egui.
         if playing {
             if layer {
-                ctx.request_repaint_after(Duration::from_millis(40));
+                let busy = self.bar_visible() || self.android.tv.panel.is_some() || self.android.tv.seek.is_some()
+                    || self.android.layer_zoom_sync != LayerZoomSync::Idle || self.android.probe.is_some();
+                let fast = busy || !self.android.layer_picture || self.player.subtitle_track() >= 0;
+                ctx.request_repaint_after(Duration::from_millis(if fast { 40 } else { 250 }));
             } else {
                 ctx.request_repaint();
             }
         } else {
             // Opening or paused: the layer is still looked after (given back
             // after the app was in the background, placed for a new video).
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(if layer && size.is_some() { 250 } else { 100 }));
         }
     }
 

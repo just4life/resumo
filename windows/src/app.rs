@@ -349,6 +349,11 @@ impl PlayerApp {
     // ---------------------------------------------------------------- playback
 
     fn play_index(&mut self, index: usize) {
+        self.playlist.reset_failures();
+        self.try_index(index);
+    }
+
+    fn try_index(&mut self, index: usize) {
         let Some(item) = self.playlist.items.get(index) else { return };
         let location = item.location.clone();
         self.remember_position();
@@ -1108,9 +1113,12 @@ impl PlayerApp {
         if self.events.error.swap(false, Ordering::SeqCst) {
             let name = self.current_title().unwrap_or_default();
             self.notify(format!("Ошибка воспроизведения: {name}"));
-            self.next(true);
-        }
-        if self.events.end_reached.swap(false, Ordering::SeqCst) {
+            self.events.end_reached.store(false, Ordering::SeqCst);
+            match self.playlist.after_error() {
+                Some(i) => self.try_index(i),
+                None => self.stop(),
+            }
+        } else if self.events.end_reached.swap(false, Ordering::SeqCst) {
             // Watched to the end: next time start from the beginning.
             if let Some(item) = self.playlist.current.and_then(|i| self.playlist.items.get(i)) {
                 self.store.forget(&item.location);
@@ -1122,7 +1130,7 @@ impl PlayerApp {
             if self.player.is_playing() {
                 self.remember_position();
             }
-            self.store.save();
+            self.store.save_async();
         }
 
         let serial = self.sink.with_frame(|f| f.serial);
@@ -1272,14 +1280,16 @@ impl PlayerApp {
         }
     }
 
-    /// Press and hold on the video: faster playback while held, as on YouTube.
-    /// Press and move sideways: scrub through the video. The window is moved
-    /// by its title bar.
+    /// On Windows use the native move loop only after a primary drag.
+    /// A secondary click still opens the menu. Shift+primary owns subtitles.
     fn hold_on_video(&mut self, ctx: &egui::Context, resp: &egui::Response) {
-        let held = resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_down());
-        if self.drag_subtitles(ctx, resp, held) {
+        let on_video = resp.is_pointer_button_down_on();
+        let primary = on_video && ctx.input(|i| i.pointer.primary_down());
+        let secondary = cfg!(windows) && on_video && ctx.input(|i| i.pointer.secondary_down());
+        if self.drag_subtitles(ctx, resp, primary) {
             return;
         }
+        let held = primary || secondary;
         if !held {
             if self.boosting {
                 self.boosting = false;
@@ -1314,6 +1324,13 @@ impl PlayerApp {
                 self.boosting = false;
                 self.player.set_rate(self.rate);
             }
+            if cfg!(windows) && primary {
+                if !self.hold_dragged && !self.fullscreen && self.has_picture() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                self.hold_dragged = true;
+                return;
+            }
             let can_scrub = self.is_active() && self.player.is_seekable() && !self.is_live();
             match (can_scrub, origin) {
                 (true, Some(o)) => {
@@ -1323,7 +1340,7 @@ impl PlayerApp {
                 // Nothing to scrub (paused, a live stream, ...).
                 _ => self.hold_dragged = true,
             }
-        } else if !self.boosting && !self.hold_dragged {
+        } else if primary && !self.boosting && !self.hold_dragged {
             if start.is_some_and(|t| now - t >= HOLD_DELAY) {
                 if self.player.is_playing() && self.has_picture() {
                     self.boosting = true;
@@ -1600,16 +1617,15 @@ impl PlayerApp {
         let to_pos = |x: f32| ((x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
         if let Some(p) = resp.hover_pos() {
             let at = to_pos(p.x);
-            painter.rect_filled(Rect::from_min_max(track.min, pos2(p.x, track.max.y)), radius, Color32::from_white_alpha(40));
+            paint_seek_fill(&painter, track, at, Color32::from_white_alpha(40));
             if let Some(len) = length {
                 resp.clone().on_hover_text_at_pointer(format_time((len as f32 * at) as i64));
             } else if let (Some(live), true) = (live, can_seek) {
                 resp.clone().on_hover_text_at_pointer(live_label(&live, Some(at)));
             }
         }
-        let filled = Rect::from_min_max(track.min, pos2(track.min.x + track.width() * pos, track.max.y));
         let at_edge = live.is_some_and(|l| l.is_at_edge()) && self.seek_drag.is_none();
-        painter.rect_filled(filled, radius, if at_edge { LIVE_COLOR } else { theme::ACCENT });
+        let playhead = paint_seek_fill(&painter, track, pos, if at_edge { LIVE_COLOR } else { theme::ACCENT });
         // The piece marked for a clip: a band with a tick at each end.
         if let (Some(marks), Some(len)) = (self.clip, length) {
             let x = |ms: i64| track.min.x + track.width() * (ms as f32 / len as f32).clamp(0.0, 1.0);
@@ -1622,7 +1638,7 @@ impl PlayerApp {
             painter.rect_filled(tick(x(marks.start)), 1.5, CLIP_COLOR);
         }
         if (hovered && can_seek) || self.seek_drag.is_some() {
-            painter.circle_filled(pos2(filled.max.x, track.center().y), 11.0, Color32::WHITE);
+            painter.circle_filled(pos2(playhead, track.center().y), 11.0, Color32::WHITE);
         }
 
         if can_seek {
@@ -2205,8 +2221,9 @@ impl PlayerApp {
         }
 
         let mut action: Option<RowAction> = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (i, item) in self.playlist.items.iter().enumerate() {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 34.0, self.playlist.items.len(), |ui, range| {
+            for i in range {
+                let item = &self.playlist.items[i];
                 let current = self.playlist.current == Some(i);
                 let selected = self.selected == Some(i);
                 let r = theme::playlist_row(ui, i, &item.title, item.duration.map(format_time), current, selected);
@@ -2631,6 +2648,24 @@ fn delay_editor(ui: &mut Ui, ms: &mut i64) -> bool {
         *ms = 0;
     }
     *ms != before
+}
+
+/// Keep the track's round cap even when only a sliver has played. A
+/// narrower rectangle would shrink its corner radius (or become a line).
+/// Return the actual playhead, independent of the width used for painting.
+fn paint_seek_fill(p: &egui::Painter, track: Rect, fraction: f32, color: Color32) -> f32 {
+    if !track.is_positive() || !fraction.is_finite() || fraction <= 0.0 {
+        return track.left();
+    }
+    let end = (track.left() + track.width() * fraction.min(1.0)).min(track.right());
+    let radius = track.height() / 2.0;
+    if end - track.left() < track.height() {
+        let cap = track.with_max_x((track.left() + track.height()).min(track.right()));
+        p.with_clip_rect(p.clip_rect().with_max_x(end)).rect_filled(cap, radius, color);
+    } else {
+        p.rect_filled(track.with_max_x(end), radius, color);
+    }
+    end
 }
 
 pub fn format_time(ms: i64) -> String {

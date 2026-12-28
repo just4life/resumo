@@ -907,15 +907,10 @@ pub fn by_address(mrl: &str) -> String {
     }
 }
 
-/// [`by_address`], waiting a moment for the address if it is being looked
-/// for (a video opened from the history right after the app started).
-pub fn by_address_waiting(mrl: &str) -> String {
-    find_address(mrl);
-    let began = std::time::Instant::now();
-    while address_pending(mrl) && began.elapsed() < ADDRESS_WAIT {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    by_address(mrl)
+/// The lookup itself is on a worker. Let the caller keep processing input
+/// until the address is known or the original fallback deadline expires.
+pub fn waiting_for_address(mrl: &str, since: std::time::Instant) -> bool {
+    since.elapsed() < ADDRESS_WAIT && address_pending(mrl)
 }
 
 /// Asks the local network who has the Windows name `name` (a NetBIOS name

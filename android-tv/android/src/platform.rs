@@ -1071,6 +1071,8 @@ fn app_visible() -> bool {
 /// "hidden". Audio-only media keeps playing, like in music players.
 pub struct BackgroundGuard {
     shared: Arc<GuardState>,
+    stop: std::sync::mpsc::Sender<()>,
+    task: Option<std::thread::JoinHandle<()>>,
 }
 
 struct GuardState {
@@ -1095,10 +1097,12 @@ impl BackgroundGuard {
             paused: AtomicBool::new(false),
         });
         let s = shared.clone();
-        std::thread::Builder::new()
+        let (stop, cancel) = std::sync::mpsc::channel();
+        let task = std::thread::Builder::new()
             .name("background-guard".into())
-            .spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(400));
+            .spawn(move || while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                cancel.recv_timeout(Duration::from_millis(400))
+            {
                 let idle = s.now_ms().saturating_sub(s.last_frame_ms.load(Ordering::SeqCst));
                 // Frames also stall for a moment while a network video opens, so
                 // ask Android before pausing.
@@ -1109,7 +1113,13 @@ impl BackgroundGuard {
                 }
             })
             .ok();
-        Self { shared }
+        Self { shared, stop, task }
+    }
+
+    // Must run before MediaPlayer drops its native handle.
+    pub fn shutdown(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(task) = self.task.take() { let _ = task.join(); }
     }
 
     /// Call once per UI frame.

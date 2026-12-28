@@ -117,6 +117,7 @@ pub struct Playlist {
     pub repeat: Repeat,
     pub shuffle: bool,
     rng: u64,
+    failed: std::collections::HashSet<usize>,
 }
 
 impl Default for Playlist {
@@ -124,9 +125,12 @@ impl Default for Playlist {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0x9E37_79B9, |d| d.as_nanos() as u64);
-        Self { items: Vec::new(), current: None, repeat: Repeat::Off, shuffle: false, rng: seed | 1 }
+        Self { items: Vec::new(), current: None, repeat: Repeat::Off, shuffle: false, rng: seed | 1, failed: Default::default() }
     }
 }
+
+#[path = "../../shared/recovery.rs"]
+mod recovery;
 
 impl Playlist {
     /// Adds a file, a folder (its media files, sorted) or an M3U playlist.
@@ -184,6 +188,7 @@ impl Playlist {
     }
 
     pub fn clear(&mut self) {
+        self.failed.clear();
         self.items.clear();
         self.current = None;
     }
@@ -279,6 +284,26 @@ mod tests {
             p.add_location(&format!("http://x/{i}.mp4"));
         }
         p
+    }
+
+    #[test]
+    fn broken_entries_terminate() {
+        for mode in [Repeat::One, Repeat::Off, Repeat::All] {
+            for shuffle in [true, false] {
+                let mut p = list(4);
+                p.current = Some(0);
+                p.repeat = mode;
+                p.shuffle = shuffle;
+                for _ in 1..4 {
+                    let i = p.after_error().unwrap();
+                    assert!(!p.failed.contains(&i));
+                    p.current = Some(i);
+                }
+                assert_eq!(p.after_error(), None);
+                p.reset_failures();
+                assert!(p.failed.is_empty());
+            }
+        }
     }
 
     #[test]

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.resumo.app.beta"
-    android:versionCode="10208002"
-    android:versionName="1.2.8-beta.2">
+    android:versionCode="10210001"
+    android:versionName="1.2.10-beta.1">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
 

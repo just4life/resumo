@@ -119,6 +119,8 @@ pub struct PlayerApp {
     /// A page of a site (Twitch, YouTube) is about to play: its location in
     /// the playlist, the site's name, and where its stream arrives from the
     /// thread asking the site.
+    #[cfg(target_os = "android")]
+    smb_pending: Option<(String, Instant)>,
     resolving: Option<(String, &'static str, mpsc::Receiver<Result<sites::Stream, String>>)>,
     /// The chat of the Twitch channel being played, unless it is turned off.
     pub(crate) chat: Option<chat::Chat>,
@@ -340,6 +342,8 @@ impl PlayerApp {
             resume_at: None,
             live: live::Detector::default(),
             clock: Instant::now(),
+            #[cfg(target_os = "android")]
+            smb_pending: None,
             resolving: None,
             chat: None,
             chat_log: chat::Log::default(),
@@ -402,9 +406,16 @@ impl PlayerApp {
     // ---------------------------------------------------------------- playback
 
     fn play_index(&mut self, index: usize) {
+        self.playlist.reset_failures();
+        self.try_index(index);
+    }
+
+    fn try_index(&mut self, index: usize) {
         let Some(item) = self.playlist.items.get(index) else { return };
         let location = item.location.clone();
         self.resolving = None;
+        #[cfg(target_os = "android")]
+        { self.smb_pending = None; }
         // A page of Twitch or YouTube is not a stream: ask the site where
         // the stream is first, without holding up the screen meanwhile.
         if let Some(site) = Site::of(&location) {
@@ -429,12 +440,44 @@ impl PlayerApp {
             self.resolving = Some((location, name, rx));
             return;
         }
+        #[cfg(target_os = "android")]
+        if location.starts_with("smb://") {
+            lan::find_address(&location);
+            let since = Instant::now();
+            if lan::waiting_for_address(&location, since) {
+                self.remember_position();
+                self.player.stop();
+                self.events.reset();
+                self.sink.clear();
+                self.playlist.current = Some(index);
+                self.selected = Some(index);
+                self.live = live::Detector::new(false);
+                self.smb_pending = Some((location, since));
+                self.notify("Подключение к серверу…");
+                return;
+            }
+        }
         self.live = live::Detector::new(false);
         self.open_index(index, None, None);
     }
 
     /// Takes a site's answer about the stream, once it is there.
     fn poll_resolving(&mut self) {
+        #[cfg(target_os = "android")]
+        if let Some((name, since)) = self.smb_pending.take() {
+            let Some(i) = self.playlist.current.filter(|&i|
+                self.playlist.items.get(i).is_some_and(|item| item.location == name)) else { return };
+            if lan::waiting_for_address(&name, since) {
+                self.smb_pending = Some((name, since));
+                if let Some(ctx) = self.events.repaint.lock().unwrap().as_ref() {
+                    ctx.request_repaint_after(Duration::from_millis(30));
+                }
+            } else {
+                self.status = None;
+                self.open_index(i, None, None);
+            }
+            return;
+        }
         let Some((location, site, rx)) = self.resolving.take() else { return };
         let result = match rx.try_recv() {
             Ok(result) => result,
@@ -519,7 +562,7 @@ impl PlayerApp {
         options.extend(audio.map(|a| format!(":input-slave={a}")));
         // A shared folder's server by its address (see `lan::by_address`).
         #[cfg(target_os = "android")]
-        let opened = lan::by_address_waiting(&source);
+        let opened = lan::by_address(&source);
         #[cfg(not(target_os = "android"))]
         let opened = source.clone();
         if let Err(e) = self.player.set_media(&opened, &options) {
@@ -578,6 +621,8 @@ impl PlayerApp {
             }
             return;
         }
+        #[cfg(target_os = "android")]
+        if self.smb_pending.is_some() { return; }
         if self.resolving.is_some() {
             return;
         }
@@ -593,6 +638,8 @@ impl PlayerApp {
         self.sink.clear();
         self.playlist.current = None;
         self.resolving = None;
+        #[cfg(target_os = "android")]
+        { self.smb_pending = None; }
         self.live = live::Detector::default();
     }
 
@@ -1006,14 +1053,16 @@ impl PlayerApp {
         // video layer the picture needs no drawing, only the subtitles do.
         if self.player.is_playing() {
             if layer {
-                ctx.request_repaint_after(Duration::from_millis(40));
+                let busy = self.android.controls_visible || self.android.view.cut_bars && !self.android.layer_picture;
+                let fast = busy || !self.android.layer_picture || self.player.subtitle_track() >= 0;
+                ctx.request_repaint_after(Duration::from_millis(if fast { 40 } else { 250 }));
             } else {
                 ctx.request_repaint();
             }
         } else {
             // Opening or paused: the layer is still looked after (given back
             // after the app was in the background).
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(if layer && size.is_some() { 250 } else { 100 }));
         }
     }
 
@@ -1346,9 +1395,12 @@ impl PlayerApp {
         if self.events.error.swap(false, Ordering::SeqCst) {
             let name = self.current_title().unwrap_or_default();
             self.notify(format!("Ошибка воспроизведения: {name}"));
-            self.next(true);
-        }
-        if self.events.end_reached.swap(false, Ordering::SeqCst) {
+            self.events.end_reached.store(false, Ordering::SeqCst);
+            match self.playlist.after_error() {
+                Some(i) => self.try_index(i),
+                None => self.stop(),
+            }
+        } else if self.events.end_reached.swap(false, Ordering::SeqCst) {
             // Watched to the end: next time start from the beginning.
             if let Some(item) = self.playlist.current.and_then(|i| self.playlist.items.get(i)) {
                 self.store.forget(&item.location);
@@ -1360,7 +1412,7 @@ impl PlayerApp {
             if self.player.is_playing() {
                 self.remember_position();
             }
-            self.store.save();
+            self.store.save_async();
         }
     }
 
@@ -1541,18 +1593,17 @@ impl PlayerApp {
         let to_pos = |x: f32| ((x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
         if let Some(p) = resp.hover_pos() {
             let at = to_pos(p.x);
-            painter.rect_filled(Rect::from_min_max(track.min, pos2(p.x, track.max.y)), radius, Color32::from_white_alpha(40));
+            paint_seek_fill(&painter, track, at, Color32::from_white_alpha(40));
             if let Some(len) = length {
                 resp.clone().on_hover_text_at_pointer(format_time((len as f32 * at) as i64));
             } else if let (Some(live), true) = (live, can_seek) {
                 resp.clone().on_hover_text_at_pointer(live_label(&live, Some(at)));
             }
         }
-        let filled = Rect::from_min_max(track.min, pos2(track.min.x + track.width() * pos, track.max.y));
         let at_edge = live.is_some_and(|l| l.is_at_edge()) && self.seek_drag.is_none();
-        painter.rect_filled(filled, radius, if at_edge { LIVE_COLOR } else { theme::ACCENT });
+        let playhead = paint_seek_fill(&painter, track, pos, if at_edge { LIVE_COLOR } else { theme::ACCENT });
         if (hovered && can_seek) || self.seek_drag.is_some() {
-            painter.circle_filled(pos2(filled.max.x, track.center().y), 11.0, Color32::WHITE);
+            painter.circle_filled(pos2(playhead, track.center().y), 11.0, Color32::WHITE);
         }
 
         if can_seek {
@@ -2149,8 +2200,9 @@ impl PlayerApp {
         }
 
         let mut action: Option<RowAction> = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (i, item) in self.playlist.items.iter().enumerate() {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 34.0, self.playlist.items.len(), |ui, range| {
+            for i in range {
+                let item = &self.playlist.items[i];
                 let current = self.playlist.current == Some(i);
                 let selected = self.selected == Some(i);
                 let r = theme::playlist_row(ui, i, &item.title, item.duration.map(format_time), current, selected);
@@ -3049,6 +3101,24 @@ fn picture_area(ctx: &egui::Context, rect: Rect) -> Rect {
     r
 }
 
+/// Keep the track's round cap even when only a sliver has played. A
+/// narrower rectangle would shrink its corner radius (or become a line).
+/// Return the actual playhead, independent of the width used for painting.
+fn paint_seek_fill(p: &egui::Painter, track: Rect, fraction: f32, color: Color32) -> f32 {
+    if !track.is_positive() || !fraction.is_finite() || fraction <= 0.0 {
+        return track.left();
+    }
+    let end = (track.left() + track.width() * fraction.min(1.0)).min(track.right());
+    let radius = track.height() / 2.0;
+    if end - track.left() < track.height() {
+        let cap = track.with_max_x((track.left() + track.height()).min(track.right()));
+        p.with_clip_rect(p.clip_rect().with_max_x(end)).rect_filled(cap, radius, color);
+    } else {
+        p.rect_filled(track.with_max_x(end), radius, color);
+    }
+    end
+}
+
 pub fn format_time(ms: i64) -> String {
     let s = ms.max(0) / 1000;
     let (h, m, s) = (s / 3600, (s / 60) % 60, s % 60);
@@ -3076,5 +3146,12 @@ mod tests {
         assert_eq!(trim_float(1.5), "1.5");
         assert_eq!(trim_float(1.15), "1.15");
         assert_eq!(trim_float(2.0), "2");
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for PlayerApp {
+    fn drop(&mut self) {
+        self.android.guard.shutdown();
     }
 }

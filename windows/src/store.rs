@@ -6,6 +6,10 @@
 //! `settings.txt` holds `key=value` lines.
 
 use std::path::PathBuf;
+#[path = "../../shared/writer.rs"]
+mod writer;
+const POSITIONS: u8 = 1;
+const SETTINGS: u8 = 2;
 
 /// How many videos to remember positions for.
 const MAX_POSITIONS: usize = 500;
@@ -46,7 +50,8 @@ pub struct Store {
     pub subtitle_scale: Option<i32>,
     /// Subtitle lift as a share of the picture height.
     pub subtitle_lift: Option<f32>,
-    dirty: bool,
+    dirty: u8,
+    writer: writer::Writer,
 }
 
 impl Store {
@@ -105,121 +110,134 @@ impl Store {
         if self.positions.len() > MAX_POSITIONS {
             self.positions.remove(0);
         }
-        self.dirty = true;
+        self.dirty |= POSITIONS;
     }
 
     pub fn forget(&mut self, location: &str) {
         let before = self.positions.len();
         self.positions.retain(|(l, _)| l != location);
-        self.dirty |= self.positions.len() != before;
+        if self.positions.len() != before {
+            self.dirty |= POSITIONS;
+        }
     }
 
     pub fn set_volume(&mut self, volume: i32) {
         if self.volume != Some(volume) {
             self.volume = Some(volume);
-            self.dirty = true;
+            self.dirty |= SETTINGS;
         }
     }
 
     pub fn set_chat_off(&mut self, off: bool) {
         if self.chat_off != off {
             self.chat_off = off;
-            self.dirty = true;
+            self.dirty |= SETTINGS;
         }
     }
 
     pub fn set_audio_device(&mut self, device: Option<String>) {
         if self.audio_device != device {
             self.audio_device = device;
-            self.dirty = true;
+            self.dirty |= SETTINGS;
         }
     }
 
     pub fn set_hdr_off(&mut self, off: bool) {
         if self.hdr_off != off {
             self.hdr_off = off;
-            self.dirty = true;
+            self.dirty |= SETTINGS;
         }
     }
 
     pub fn set_hdr_brightness(&mut self, percent: i32) {
         if self.hdr_brightness != Some(percent) {
             self.hdr_brightness = Some(percent);
-            self.dirty = true;
+            self.dirty |= SETTINGS;
         }
     }
 
     pub fn set_subtitle_scale(&mut self, percent: i32) {
         if self.subtitle_scale != Some(percent) {
             self.subtitle_scale = Some(percent);
-            self.dirty = true;
+            self.dirty |= SETTINGS;
         }
     }
 
     pub fn set_subtitle_lift(&mut self, lift: f32) {
         if self.subtitle_lift != Some(lift) {
             self.subtitle_lift = Some(lift);
-            self.dirty = true;
+            self.dirty |= SETTINGS;
         }
     }
 
-    /// Writes both files if anything changed since the last save.
-    pub fn save(&mut self) {
-        if !self.dirty {
-            return;
-        }
+    pub fn save(&mut self) { self.flush(false); }
+    pub fn save_async(&mut self) { self.flush(true); }
+
+    fn flush(&mut self, background: bool) {
+        if !self.writer.ready(!background, &mut self.dirty) || self.dirty == 0 { return; }
         let Some(dir) = &self.dir else { return };
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
-        let mut positions = String::new();
-        for (loc, ms) in &self.positions {
-            // A location with a newline could not be read back; skip it.
-            if !loc.contains(['\n', '\r']) {
-                positions.push_str(&format!("{ms}\t{loc}\n"));
+        let mut batch = Vec::new();
+        if self.dirty & POSITIONS != 0 {
+            let mut positions = String::new();
+            for (loc, ms) in &self.positions {
+                // A location with a newline could not be read back; skip it.
+                if !loc.contains(['\n', '\r']) {
+                    positions.push_str(&format!("{ms}\t{loc}\n"));
+                }
             }
+            batch.push((POSITIONS, dir.join("positions.tsv"), positions));
         }
-        let mut settings = String::new();
-        if let Some(v) = self.volume {
-            settings.push_str(&format!("volume={v}\n"));
+        if self.dirty & SETTINGS != 0 {
+            let mut settings = String::new();
+            if let Some(v) = self.volume {
+                settings.push_str(&format!("volume={v}\n"));
+            }
+            if let Some(d) = &self.audio_device {
+                settings.push_str(&format!("audio_device={d}\n"));
+            }
+            if let Some(p) = &self.proxy {
+                settings.push_str(&format!("proxy={p}\n"));
+            }
+            if self.chat_off {
+                settings.push_str("twitch_chat=off\n");
+            }
+            if self.hdr_off {
+                settings.push_str("hdr_to_sdr=off\n");
+            }
+            if let Some(b) = self.hdr_brightness {
+                settings.push_str(&format!("hdr_brightness={b}\n"));
+            }
+            if let Some(p) = self.subtitle_scale {
+                settings.push_str(&format!("subtitle_scale={p}\n"));
+            }
+            if let Some(l) = self.subtitle_lift {
+                settings.push_str(&format!("subtitle_lift={l}\n"));
+            }
+            batch.push((SETTINGS, dir.join("settings.txt"), settings));
         }
-        if let Some(d) = &self.audio_device {
-            settings.push_str(&format!("audio_device={d}\n"));
-        }
-        if let Some(p) = &self.proxy {
-            settings.push_str(&format!("proxy={p}\n"));
-        }
-        if self.chat_off {
-            settings.push_str("twitch_chat=off\n");
-        }
-        if self.hdr_off {
-            settings.push_str("hdr_to_sdr=off\n");
-        }
-        if let Some(b) = self.hdr_brightness {
-            settings.push_str(&format!("hdr_brightness={b}\n"));
-        }
-        if let Some(p) = self.subtitle_scale {
-            settings.push_str(&format!("subtitle_scale={p}\n"));
-        }
-        if let Some(l) = self.subtitle_lift {
-            settings.push_str(&format!("subtitle_lift={l}\n"));
-        }
-        let ok = write_atomic(&dir.join("positions.tsv"), &positions)
-            && write_atomic(&dir.join("settings.txt"), &settings);
-        if ok {
-            self.dirty = false;
-        }
+        self.dirty = self.writer.submit(batch, background);
     }
-}
-
-fn write_atomic(path: &std::path::Path, text: &str) -> bool {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_saves_are_ordered_and_independent() {
+        let dir = std::env::temp_dir().join(format!("resumo-write-{}", std::process::id()));
+        let mut s = Store::load_from(Some(dir.clone()));
+        s.set_position("video", 12000, None);
+        s.save_async();
+        s.set_position("video", 17000, None);
+        s.save();
+        assert_eq!(Store::load_from(Some(dir.clone())).position("video"), Some(17000));
+        assert!(!dir.join("settings.txt").exists());
+        s.set_volume(72);
+        s.save();
+        assert_eq!(Store::load_from(Some(dir.clone())).volume, Some(72));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn positions_round_trip_and_rules() {

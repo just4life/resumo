@@ -9,6 +9,11 @@
 //! `key=value` lines.
 
 use std::path::PathBuf;
+#[path = "../../shared/writer.rs"]
+mod writer;
+const POSITIONS: u8 = 1;
+const SETTINGS: u8 = 2;
+const WATCHED: u8 = 4;
 
 /// How many videos to remember positions for.
 const MAX_POSITIONS: usize = 500;
@@ -70,7 +75,10 @@ pub struct Store {
     pub audio_device: Option<String>,
     /// The user turned off the chat shown with Twitch streams.
     pub chat_off: bool,
-    dirty: bool,
+    dirty: u8,
+    writer: writer::Writer,
+    by_name: std::collections::HashMap<String, (i64, Option<i64>)>,
+    watched_set: std::collections::HashSet<String>,
 }
 
 impl Store {
@@ -107,25 +115,29 @@ impl Store {
                 }
             }
         }
+        for (loc, ms, len) in &store.positions {
+            store.by_name.insert(loc.clone(), (*ms, *len));
+        }
+        store.watched_set.extend(store.watched.iter().cloned());
         store
     }
 
     /// Saved position for `location`, if it is worth resuming from.
     pub fn position(&self, location: &str) -> Option<i64> {
-        self.positions.iter().rev().find(|(l, ..)| l == location).map(|&(_, ms, _)| ms)
+        self.by_name.get(location).map(|v| v.0)
     }
 
     /// How much of `location` was seen, if any.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn seen(&self, location: &str) -> Option<Seen> {
-        if let Some(&(_, ms, len)) = self.positions.iter().rev().find(|(l, ..)| l == location) {
+        if let Some(&(ms, len)) = self.by_name.get(location) {
             let share = len.filter(|&len| len > 0).map(|len| ms as f64 / len as f64);
             if share.is_some_and(|s| s >= WATCHED_SHARE) {
                 return Some(Seen::Finished { share: share.map(|s| s as f32) });
             }
             return Some(Seen::Started { at_ms: ms, share: share.map(|s| s as f32) });
         }
-        self.watched.iter().any(|l| l == location).then_some(Seen::Finished { share: None })
+        self.watched_set.contains(location).then_some(Seen::Finished { share: None })
     }
 
     /// Remembers where `location` was stopped. Positions near the start or the
@@ -149,9 +161,10 @@ impl Store {
         self.positions.retain(|(l, ..)| l != location);
         self.positions.push((location.to_owned(), ms, length));
         if self.positions.len() > MAX_POSITIONS {
-            self.positions.remove(0);
+            self.by_name.remove(&self.positions.remove(0).0);
         }
-        self.dirty = true;
+        self.by_name.insert(location.to_owned(), (ms, length));
+        self.dirty |= POSITIONS;
     }
 
     /// `location` was watched to the end: marked watched, and the next time
@@ -168,84 +181,101 @@ impl Store {
         self.watched.retain(|l| l != location);
         self.watched.push(location.to_owned());
         if self.watched.len() > MAX_WATCHED {
-            self.watched.remove(0);
+            self.watched_set.remove(&self.watched.remove(0));
         }
-        self.dirty = true;
+        self.watched_set.insert(location.to_owned());
+        self.dirty |= WATCHED;
     }
 
     pub fn forget(&mut self, location: &str) {
         let before = self.positions.len();
         self.positions.retain(|(l, ..)| l != location);
-        self.dirty |= self.positions.len() != before;
+        if self.positions.len() != before {
+            self.dirty |= POSITIONS;
+            self.by_name.remove(location);
+        }
     }
 
     pub fn set_volume(&mut self, volume: i32) {
         if self.volume != Some(volume) {
             self.volume = Some(volume);
-            self.dirty = true;
+            self.dirty |= SETTINGS;
         }
     }
 
     pub fn set_chat_off(&mut self, off: bool) {
         if self.chat_off != off {
             self.chat_off = off;
-            self.dirty = true;
+            self.dirty |= SETTINGS;
         }
     }
 
     pub fn set_audio_device(&mut self, device: Option<String>) {
         if self.audio_device != device {
             self.audio_device = device;
-            self.dirty = true;
+            self.dirty |= SETTINGS;
         }
     }
 
-    /// Writes both files if anything changed since the last save.
-    pub fn save(&mut self) {
-        if !self.dirty {
-            return;
-        }
+    pub fn save(&mut self) { self.flush(false); }
+    pub fn save_async(&mut self) { self.flush(true); }
+
+    fn flush(&mut self, background: bool) {
+        if !self.writer.ready(!background, &mut self.dirty) || self.dirty == 0 { return; }
         let Some(dir) = &self.dir else { return };
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
-        let mut positions = String::new();
-        // A location with a newline could not be read back; skip it.
-        for (loc, ms, len) in self.positions.iter().filter(|(l, ..)| !l.contains(['\n', '\r'])) {
-            match len {
-                Some(len) => positions.push_str(&format!("{ms}/{len}\t{loc}\n")),
-                None => positions.push_str(&format!("{ms}\t{loc}\n")),
+        let mut batch = Vec::new();
+        if self.dirty & POSITIONS != 0 {
+            let mut positions = String::new();
+            // A location with a newline could not be read back; skip it.
+            for (loc, ms, len) in self.positions.iter().filter(|(l, ..)| !l.contains(['\n', '\r'])) {
+                match len {
+                    Some(len) => positions.push_str(&format!("{ms}/{len}\t{loc}\n")),
+                    None => positions.push_str(&format!("{ms}\t{loc}\n")),
+                }
             }
+            batch.push((POSITIONS, dir.join("positions.tsv"), positions));
         }
-        let watched: String =
-            self.watched.iter().filter(|l| !l.contains(['\n', '\r'])).map(|l| format!("{l}\n")).collect();
-        let mut settings = String::new();
-        if let Some(v) = self.volume {
-            settings.push_str(&format!("volume={v}\n"));
+        if self.dirty & WATCHED != 0 {
+            let watched: String =
+                self.watched.iter().filter(|l| !l.contains(['\n', '\r'])).map(|l| format!("{l}\n")).collect();
+            batch.push((WATCHED, dir.join("watched.txt"), watched));
         }
-        if let Some(d) = &self.audio_device {
-            settings.push_str(&format!("audio_device={d}\n"));
+        if self.dirty & SETTINGS != 0 {
+            let mut settings = String::new();
+            if let Some(v) = self.volume {
+                settings.push_str(&format!("volume={v}\n"));
+            }
+            if let Some(d) = &self.audio_device {
+                settings.push_str(&format!("audio_device={d}\n"));
+            }
+            if self.chat_off {
+                settings.push_str("twitch_chat=off\n");
+            }
+            batch.push((SETTINGS, dir.join("settings.txt"), settings));
         }
-        if self.chat_off {
-            settings.push_str("twitch_chat=off\n");
-        }
-        let ok = write_atomic(&dir.join("positions.tsv"), &positions)
-            && write_atomic(&dir.join("watched.txt"), &watched)
-            && write_atomic(&dir.join("settings.txt"), &settings);
-        if ok {
-            self.dirty = false;
-        }
+        self.dirty = self.writer.submit(batch, background);
     }
-}
-
-fn write_atomic(path: &std::path::Path, text: &str) -> bool {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_saves_are_ordered_and_independent() {
+        let dir = std::env::temp_dir().join(format!("resumo-write-{}", std::process::id()));
+        let mut s = Store::load_from(Some(dir.clone()));
+        s.set_position("video", 12000, None);
+        s.save_async();
+        s.set_position("video", 17000, None);
+        s.save();
+        assert_eq!(Store::load_from(Some(dir.clone())).position("video"), Some(17000));
+        assert!(!dir.join("settings.txt").exists());
+        s.set_volume(72);
+        s.save();
+        assert_eq!(Store::load_from(Some(dir.clone())).volume, Some(72));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn positions_round_trip_and_rules() {
@@ -305,3 +335,4 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 }
+
