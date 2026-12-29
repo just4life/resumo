@@ -21,9 +21,11 @@ done
 test "$i" -lt 70 || { echo "Emulator boot timed out"; exit 1; }
 adb shell input keyevent KEYCODE_WAKEUP
 adb shell wm dismiss-keyguard
+# Wait for the launcher to be ready before resizing the guest display.
+sleep 12
 adb shell wm size 720x1280
 adb shell wm density 320
-adb shell input keyevent 82
+sleep 5
 adb install android/dist/Resumo-Beta-android-x86_64.apk
 pkg=org.resumo.app.beta
 adb shell pm grant "$pkg" android.permission.POST_NOTIFICATIONS
@@ -37,7 +39,14 @@ adb shell content query --uri content://media/external/video/media --projection 
 launch() {
     adb shell am start -W -n "$pkg/android.app.NativeActivity"
     sleep 5
-    adb shell input tap 360 230
+    # A slow first boot can leave a Pixel Launcher dialog in front of
+    # NativeActivity. Dismiss only that launcher dialog on the CI device.
+    if adb shell dumpsys window windows | grep 'mCurrentFocus' | grep -Ei 'nexuslauncher|Pixel Launcher'; then
+        adb shell input tap 260 640
+        sleep 3
+    fi
+    # Use the empty playlist's Add files button in portrait.
+    adb shell input tap 360 960
     sleep 3
 }
 shot() {
@@ -54,7 +63,7 @@ adb shell pm grant "$pkg" android.permission.READ_MEDIA_VIDEO
 launch
 shot videos
 # At 720x1280 the first row starts below the search field at y=365.
-adb shell input swipe 280 435 280 435 900
+adb shell input swipe 280 435 280 435 1100
 sleep 1
 adb shell input tap 280 602
 sleep 1
