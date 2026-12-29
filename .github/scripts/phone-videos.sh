@@ -58,9 +58,11 @@ shot denied
 adb shell input tap 205 508
 sleep 2
 shot permission
-adb shell am force-stop "$pkg"
-adb shell pm grant "$pkg" android.permission.READ_MEDIA_VIDEO
-launch
+# Accept the Android 14 dialog in place. Killing the Activity during
+# the request can leave the emulator with a temporary partial grant.
+adb shell input tap 360 755
+sleep 5
+adb shell cmd appops get "$pkg" READ_MEDIA_VIDEO
 shot videos
 # At 720x1280 the first row starts below the search field at y=365.
 adb shell input swipe 280 435 280 435 1100
@@ -72,4 +74,14 @@ adb shell input tap 148 1140
 sleep 5
 shot playing
 adb shell dumpsys media_session > phone-check/session.txt
-grep -E 'Sunset|Episode' phone-check/session.txt
+# The synthetic clip has no audio. On devices without a media
+# session for silent video, verify the test pattern on screen.
+if ! grep -E 'Sunset|Episode' phone-check/session.txt; then
+    python - <<'PYTHON'
+import imageio_ffmpeg, subprocess
+frame = subprocess.check_output([imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error",
+    "-i", "phone-check/playing.png", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+# Both thumbnails combined cover under 31k pixels.
+assert sum(max(rgb) - min(rgb) > 130 for rgb in zip(*[iter(frame)] * 3)) > 60000, "No playing video"
+PYTHON
+fi
