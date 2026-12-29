@@ -22,6 +22,9 @@ pub struct Item {
     pub title: String,
     /// Length in milliseconds once known.
     pub duration: Option<i64>,
+    // Keep an external provider's descriptor alive for replay of this item.
+    #[cfg(target_os = "android")]
+    pub descriptor: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
 }
 
 impl Item {
@@ -35,7 +38,11 @@ impl Item {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| location.clone())
         };
-        Self { location, title, duration: None }
+        Self {
+            location, title, duration: None,
+            #[cfg(target_os = "android")]
+            descriptor: None,
+        }
     }
 }
 

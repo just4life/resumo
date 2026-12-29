@@ -67,7 +67,7 @@ jobs:
           fi
           unset KEYSTORE
           trap 'rm -f android/resumo.keystore' EXIT
-          VERSION=1.2.10-beta.3 bash android/build-apk.sh
+          VERSION=1.2.10-beta.4 bash android/build-apk.sh
           tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$tools/apksigner" verify --print-certs dist/*.apk
           "$tools/aapt2" dump badging dist/*.apk > "$RUNNER_TEMP/package.txt"

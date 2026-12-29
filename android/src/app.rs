@@ -391,15 +391,6 @@ impl PlayerApp {
             },
         };
         app.add_paths(files, true);
-        #[cfg(target_os = "android")]
-        if let Some(loc) = platform::intent_location() {
-            if loc.contains("://") {
-                app.playlist.add_location(&loc);
-                app.play_index(0);
-            } else {
-                app.add_paths(vec![PathBuf::from(loc)], true);
-            }
-        }
         Ok(app)
     }
 
@@ -1171,8 +1162,28 @@ impl PlayerApp {
 
     // ------------------------------------------------------------ per frame
 
+    #[cfg(target_os = "android")]
+    fn open_from_intent(&mut self) {
+        let Some((loc, descriptor)) = platform::intent_location() else { return };
+        self.android.browser = None;
+        self.url_dialog = None;
+        self.android.lan_dialog = None;
+        self.show_playlist = false;
+        if loc.contains("://") {
+            let index = self.playlist.items.len();
+            let mut item = playlist::Item::new(loc);
+            item.descriptor = descriptor.map(Arc::new);
+            self.playlist.items.push(item);
+            self.play_index(index);
+        } else {
+            self.add_paths(vec![PathBuf::from(loc)], true);
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_events();
+        #[cfg(target_os = "android")]
+        self.open_from_intent();
         let serial = self.sink.with_frame(|f| f.serial);
         if serial != self.frame_serial {
             self.frame_serial = serial;

@@ -50,6 +50,8 @@ pub enum MediaAction {
 
 static PLAYBACK_CLASS: OnceLock<GlobalRef> = OnceLock::new();
 static MEDIA_ACTIONS: std::sync::Mutex<Vec<MediaAction>> = std::sync::Mutex::new(Vec::new());
+// Process the launch URI on the first frame and later ones only on demand.
+static VIEW_PENDING: AtomicBool = AtomicBool::new(true);
 static MEDIA_WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 extern "system" fn playback_action(_env: JNIEnv, _class: jni::objects::JClass, code: jni::sys::jint, arg: jni::sys::jlong) {
@@ -57,6 +59,11 @@ extern "system" fn playback_action(_env: JNIEnv, _class: jni::objects::JClass, c
         1 => MediaAction::Play,
         2 => MediaAction::Pause,
         7 => MediaAction::Toggle,
+        8 => {
+            VIEW_PENDING.store(true, Ordering::Release);
+            if let Some(wake) = MEDIA_WAKE.get() { wake(); }
+            return;
+        }
         3 => MediaAction::Next,
         4 => MediaAction::Prev,
         5 if arg == -10001 => MediaAction::SeekBy(10_000),
@@ -1050,13 +1057,10 @@ pub fn clipboard_text() -> Option<String> {
 /// What the app was opened with ("Open with Resumo" in a file manager or a
 /// browser): a local path when the file is reachable by path, otherwise an
 /// `fd://` or network location libVLC can play directly.
-pub fn intent_location() -> Option<String> {
+pub fn intent_location() -> Option<(String, Option<std::os::fd::OwnedFd>)> {
+    if !VIEW_PENDING.swap(false, Ordering::AcqRel) { return None; }
     with_env(|env, activity| {
-        let intent = env.call_method(activity, "getIntent", "()Landroid/content/Intent;", &[])?.l()?;
-        if intent.is_null() {
-            return Ok(None);
-        }
-        let uri = env.call_method(&intent, "getData", "()Landroid/net/Uri;", &[])?.l()?;
+        let uri = env.call_method(activity, "takeViewUri", "()Landroid/net/Uri;", &[])?.l()?;
         if uri.is_null() {
             return Ok(None);
         }
@@ -1071,7 +1075,7 @@ pub fn intent_location() -> Option<String> {
         match scheme.as_str() {
             "file" => {
                 let p = env.call_method(&uri, "getPath", "()Ljava/lang/String;", &[])?.l()?;
-                jstr(env, p)
+                Ok(jstr(env, p)?.map(|path| (path, None)))
             }
             "content" => {
                 let resolver =
@@ -1093,7 +1097,7 @@ pub fn intent_location() -> Option<String> {
             }
             _ => {
                 let s = env.call_method(&uri, "toString", "()Ljava/lang/String;", &[])?.l()?;
-                jstr(env, s)
+                Ok(jstr(env, s)?.map(|url| (url, None)))
             }
         }
     })
@@ -1102,14 +1106,16 @@ pub fn intent_location() -> Option<String> {
 
 /// A plain path when the descriptor points at a file we can open by name
 /// (keeps resume positions and the folder's subtitles working), else `fd://N`.
-fn fd_location(fd: i32) -> String {
+fn fd_location(fd: i32) -> (String, Option<std::os::fd::OwnedFd>) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: ParcelFileDescriptor.detachFd transferred ownership to us.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
     if let Ok(target) = std::fs::read_link(format!("/proc/self/fd/{fd}")) {
         if target.is_absolute() && std::fs::File::open(&target).is_ok() {
-            unsafe { libc::close(fd) };
-            return target.to_string_lossy().into_owned();
+            return (target.to_string_lossy().into_owned(), None);
         }
     }
-    format!("fd://{fd}")
+    (format!("fd://{fd}"), Some(owned))
 }
 
 /// Places to start browsing from: internal storage, then SD cards and USB drives.

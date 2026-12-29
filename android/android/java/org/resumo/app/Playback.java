@@ -27,7 +27,7 @@ import android.os.Looper;
  * methods; button presses come back through {@link #action}.
  */
 public final class Playback {
-    public static final int PLAY = 1, PAUSE = 2, NEXT = 3, PREV = 4, SEEK = 5, STOP = 6, TOGGLE = 7;
+    public static final int PLAY = 1, PAUSE = 2, NEXT = 3, PREV = 4, SEEK = 5, STOP = 6, TOGGLE = 7, OPEN = 8;
 
     /**
      * The notification channel. A channel's importance can't be changed once

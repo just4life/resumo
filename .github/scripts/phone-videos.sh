@@ -36,8 +36,25 @@ for item in Movies/Episode.mp4 DCIM/Camera/Sunset.mp4; do
     sleep 2
 done
 adb shell content query --uri content://media/external/video/media --projection _id:_display_name
+# Query Android's resolver exactly as a file manager can, including a
+# MIME-only query before it grants access to the chosen content URI.
+view=android.intent.action.VIEW
+handlers() {
+    adb shell cmd package query-activities --components -a "$view" "$@" | tee -a phone-check/handlers.txt
+}
+expect_player() {
+    handlers "$@" | grep -F "$pkg/"
+}
+expect_player -t video/mp4
+expect_player -t 'video/*' -d content://com.example.files/42
+expect_player -t video/x-matroska -d file:///sdcard/Movies/clip.mkv
+expect_player -t video/mp4 -d http://127.0.0.1:8080/stream
+expect_player -t application/octet-stream -d content://com.example.files/Film.2026.mp4
+expect_player -d file:///sdcard/Movies/clip.mkv
+if handlers -d content://com.example.files/report.pdf -t application/pdf | grep -F "$pkg/"; then exit 1; fi
+if handlers -d https://example.org/ | grep -F "$pkg/"; then exit 1; fi
 launch() {
-    adb shell am start -W -n "$pkg/android.app.NativeActivity"
+    adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$pkg"
     sleep 5
     # A slow first boot can leave a Pixel Launcher dialog in front of
     # NativeActivity. Dismiss only that launcher dialog on the CI device.
@@ -85,3 +102,28 @@ frame = subprocess.check_output([imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "
 assert sum(max(rgb) - min(rgb) > 130 for rgb in zip(*[iter(frame)] * 3)) > 60000, "No playing video"
 PYTHON
 fi
+
+# Open a video from a stopped process and another in the same running task.
+open_video() {
+    local id
+    id=$(adb shell content query --uri content://media/external/video/media --projection _id:_display_name |
+        sed -n "s/.*_id=\([0-9]*\), _display_name=$1.mp4.*/\1/p")
+    test -n "$id"
+    adb shell am start -W -a "$view" -d "content://media/external/video/media/$id" -t video/mp4 -p "$pkg"
+    for attempt in {1..15}; do
+        sleep 1
+        adb shell dumpsys media_session > "phone-check/session-$1.txt"
+        if grep -F "description=$1," "phone-check/session-$1.txt" && grep -F 'state=PLAYING' "phone-check/session-$1.txt"; then
+            sleep 2
+            shot "view-$1"
+            return 0
+        fi
+    done
+    shot "failed-$1"
+    return 1
+}
+adb shell am force-stop "$pkg"
+open_video Episode
+player_pid=$(adb shell pidof "$pkg")
+open_video Sunset
+test "$player_pid" = "$(adb shell pidof "$pkg")"

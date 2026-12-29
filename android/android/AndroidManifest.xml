@@ -36,7 +36,7 @@
         android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
 
         <activity
-            android:name="android.app.NativeActivity"
+            android:name="org.resumo.app.PlayerActivity"
             android:exported="true"
             android:launchMode="singleTask"
             android:supportsPictureInPicture="true"
@@ -50,15 +50,90 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- "Open with Resumo" for video and audio files. -->
+            <!-- File managers can query by MIME before attaching a URI.
+                 A MIME-only filter also accepts content: and file: URIs. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="content" />
-                <data android:scheme="file" />
+                <category android:name="android.intent.category.OPENABLE" />
                 <data android:mimeType="video/*" />
                 <data android:mimeType="audio/*" />
+                <data android:mimeType="application/mp4" />
+                <data android:mimeType="application/ogg" />
+                <data android:mimeType="application/x-matroska" />
+                <data android:mimeType="application/matroska" />
+                <data android:mimeType="application/x-mpegurl" />
+                <data android:mimeType="application/vnd.apple.mpegurl" />
+            </intent-filter>
+
+            <!-- Remote shares can be served through a local HTTP stream. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <category android:name="android.intent.category.OPENABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+                <data android:scheme="rtsp" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="application/mp4" />
+                <data android:mimeType="application/ogg" />
+                <data android:mimeType="application/x-matroska" />
+                <data android:mimeType="application/matroska" />
+                <data android:mimeType="application/x-mpegurl" />
+                <data android:mimeType="application/vnd.apple.mpegurl" />
+            </intent-filter>
+
+            <!-- Limit unknown types to recognizable video filenames. Keep
+                 untyped URIs separate from application/octet-stream. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <category android:name="android.intent.category.OPENABLE" />
+                <data android:scheme="file" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:pathPattern=".*\\.mp4" android:pathSuffix=".mp4" />
+                <data android:pathPattern=".*\\.mkv" android:pathSuffix=".mkv" />
+                <data android:pathPattern=".*\\.webm" android:pathSuffix=".webm" />
+                <data android:pathPattern=".*\\.mov" android:pathSuffix=".mov" />
+                <data android:pathPattern=".*\\.avi" android:pathSuffix=".avi" />
+                <data android:pathPattern=".*\\.m4v" android:pathSuffix=".m4v" />
+                <data android:pathPattern=".*\\.mpg" android:pathSuffix=".mpg" />
+                <data android:pathPattern=".*\\.mpeg" android:pathSuffix=".mpeg" />
+                <data android:pathPattern=".*\\.3gp" android:pathSuffix=".3gp" />
+                <data android:pathPattern=".*\\.flv" android:pathSuffix=".flv" />
+                <data android:pathPattern=".*\\.ts" android:pathSuffix=".ts" />
+                <data android:pathPattern=".*\\.m2ts" android:pathSuffix=".m2ts" />
+                <data android:pathPattern=".*\\.wmv" android:pathSuffix=".wmv" />
+                <data android:pathPattern=".*\\.ogv" android:pathSuffix=".ogv" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <category android:name="android.intent.category.OPENABLE" />
+                <data android:scheme="file" />
+                <data android:scheme="content" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:host="*" />
+                <data android:pathPattern=".*\\.mp4" android:pathSuffix=".mp4" />
+                <data android:pathPattern=".*\\.mkv" android:pathSuffix=".mkv" />
+                <data android:pathPattern=".*\\.webm" android:pathSuffix=".webm" />
+                <data android:pathPattern=".*\\.mov" android:pathSuffix=".mov" />
+                <data android:pathPattern=".*\\.avi" android:pathSuffix=".avi" />
+                <data android:pathPattern=".*\\.m4v" android:pathSuffix=".m4v" />
+                <data android:pathPattern=".*\\.mpg" android:pathSuffix=".mpg" />
+                <data android:pathPattern=".*\\.mpeg" android:pathSuffix=".mpeg" />
+                <data android:pathPattern=".*\\.3gp" android:pathSuffix=".3gp" />
+                <data android:pathPattern=".*\\.flv" android:pathSuffix=".flv" />
+                <data android:pathPattern=".*\\.ts" android:pathSuffix=".ts" />
+                <data android:pathPattern=".*\\.m2ts" android:pathSuffix=".m2ts" />
+                <data android:pathPattern=".*\\.wmv" android:pathSuffix=".wmv" />
+                <data android:pathPattern=".*\\.ogv" android:pathSuffix=".ogv" />
             </intent-filter>
         </activity>
 
