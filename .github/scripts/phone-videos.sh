@@ -54,7 +54,8 @@ expect_player -d file:///sdcard/Movies/clip.mkv
 if handlers -d content://com.example.files/report.pdf -t application/pdf | grep -F "$pkg/"; then exit 1; fi
 if handlers -d https://example.org/ | grep -F "$pkg/"; then exit 1; fi
 launch() {
-    adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$pkg"
+    adb shell cmd package query-activities --components -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$pkg" | grep -F "$pkg/org.resumo.app.PlayerActivity"
+    adb shell am start -W -n "$pkg/org.resumo.app.PlayerActivity"
     sleep 5
     # A slow first boot can leave a Pixel Launcher dialog in front of
     # NativeActivity. Dismiss only that launcher dialog on the CI device.
