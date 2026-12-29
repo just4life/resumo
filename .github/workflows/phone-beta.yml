@@ -36,6 +36,25 @@ jobs:
           workspaces: android/android
           cache-on-failure: true
           key: ${{ matrix.abi }}
+      - name: Locate libVLC archive
+        run: |
+          version=$(sed -n 's/^VLC_VERSION=".*:-\([0-9.]*\)}"/\1/p' android/android/build-apk.sh)
+          test -n "$version"
+          echo "VLC_VERSION=$version" >> "$GITHUB_ENV"
+          echo "VLC_AAR=$RUNNER_TEMP/libvlc-all-$version.aar" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.VLC_AAR }}
+          key: phone-libvlc-${{ env.VLC_VERSION }}
+      - name: Fetch libVLC from Maven Central
+        run: |
+          if [ ! -f "$VLC_AAR" ]; then
+            artifact="org/videolan/android/libvlc-all/$VLC_VERSION/libvlc-all-$VLC_VERSION.aar"
+            curl -fsSL --retry 2 -o "$VLC_AAR" "https://repo.maven.apache.org/maven2/$artifact" ||
+              curl -fsSL --retry 2 -o "$VLC_AAR" "https://maven-central.storage-download.googleapis.com/maven2/$artifact" ||
+              curl -fsSL --retry 2 -o "$VLC_AAR" "https://repo1.maven.org/maven2/$artifact"
+          fi
+          unzip -tq "$VLC_AAR"
       - name: Build and verify phone APK
         working-directory: android
         env:
